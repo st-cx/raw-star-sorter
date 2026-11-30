@@ -29,7 +29,7 @@ def ps_quote(value):
 def run_ps(script, root, *extra, check=True, shell=None):
     command = '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & ' + ps_quote(script)
     command += ' -Path ' + ps_quote(root)
-    if Path(script).name in ('sort-by-rating.ps1', 'sync-tags-to-nef.ps1', 'export-selected.ps1') and not (TOOLKIT / 'tools' / 'exiftool' / 'exiftool.exe').is_file():
+    if Path(script).name in ('sort-by-rating.ps1', 'sync-tags-to-nef.ps1', 'export-selected.ps1', 'merge-photos.ps1') and not (TOOLKIT / 'tools' / 'exiftool' / 'exiftool.exe').is_file():
         command += ' -ExifToolPath ' + ps_quote(EXIFTOOL)
     command += ''.join(' ' + (item if str(item).startswith('-') else ps_quote(item)) for item in extra)
     command += ' -PassThru | ConvertTo-Json -Compress'
@@ -624,6 +624,28 @@ class RatingWorkflowTests(unittest.TestCase):
         self.assertEqual((destination / '五星.NEF').read_bytes(), (self.root / 'matched_nef' / '五星.NEF').read_bytes())
         result, _ = run_ps(TOOLKIT / 'export-selected.ps1', self.root, '-Destination', str(destination), check=False)
         self.assertNotEqual(result.returncode, 0)
+
+    def test_merge_selects_the_same_pairs_in_both_layouts_and_preserves_zero(self):
+        self.photo('four', 4)
+        self.photo('five', 5)
+        self.photo('zero', 0)
+        zero_before = {name: data for name, data in snapshot(self.root).items()
+                       if Path(name).stem == 'zero'}
+        script = TOOLKIT / 'merge-photos.ps1'
+        flat = self.root / 'flat'
+        grouped = self.root / 'grouped'
+        _, flat_result = run_ps(script, self.root, '-Mode', 'Pairs', '-Stars', '4,5',
+                                '-Destination', str(flat))
+        _, grouped_result = run_ps(script, self.root, '-Mode', 'Pairs', '-Stars', '4-5',
+                                   '-Layout', 'ByRating', '-Action', 'Move', '-Destination', str(grouped))
+        self.assertEqual((flat_result['Photos'], grouped_result['Photos']), (2, 2))
+        self.assertEqual(grouped_result['SkippedZero'], 1)
+        self.assertEqual({f.name.lower(): f.read_bytes() for f in flat.iterdir()},
+                         {f.name.lower(): f.read_bytes() for f in grouped.glob('*/*')})
+        for rating, name in [('4', 'four'), ('5', 'five')]:
+            self.assertEqual({f.suffix.lower() for f in (grouped / rating).glob(name + '.*')}, {'.jpg', '.nef'})
+        self.assertEqual({name: data for name, data in snapshot(self.root).items()
+                          if Path(name).stem == 'zero'}, zero_before)
 
     def test_menu_preview_cancel_then_execute(self):
         self.photo('菜单操作', 5)
