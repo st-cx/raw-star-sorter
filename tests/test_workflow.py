@@ -537,7 +537,9 @@ class RatingWorkflowTests(unittest.TestCase):
         for previous in (raw, sidecar):
             target = self.root / '5' / previous.name
             self.assertEqual(read_tags(target, '-XMP-xmp:Rating')['XMP-xmp:Rating'], 5)
-            self.assertEqual(target.with_name(target.name + '_original').read_bytes(), original[previous])
+            backup = self.root / '.raw-star-sorter' / 'metadata-backups' / 'first' / '5' / (target.name + '_original')
+            self.assertEqual(backup.read_bytes(), original[previous])
+            self.assertFalse(target.with_name(target.name + '_original').exists())
             self.assertEqual(read_tags(target, '-XMP-xmp:Label')['XMP-xmp:Label'], 'Old')
         for target in (rejected_raw, rejected_sidecar, unrated_raw, unrated_sidecar):
             self.assertEqual(target.read_bytes(), original[target])
@@ -590,7 +592,9 @@ class RatingWorkflowTests(unittest.TestCase):
             tags = read_tags(target, '-XMP-xmp:Rating', '-XMP-xmp:Label')
             self.assertEqual(tags['XMP-xmp:Rating'], 5)
             self.assertEqual(tags['XMP-xmp:Label'], 'New')
-            self.assertEqual(target.with_name(target.name + '_original').read_bytes(), original[previous])
+            backup = self.root / '.raw-star-sorter' / 'metadata-backups' / 'first' / '5' / (target.name + '_original')
+            self.assertEqual(backup.read_bytes(), original[previous])
+            self.assertFalse(target.with_name(target.name + '_original').exists())
 
     def test_sync_synchronizes_hidden_raw_and_xmp_without_backups(self):
         _, raw, sidecar = self.metadata_photo('隐藏同步', 4, tags=('-XMP-xmp:Label=New',))
@@ -643,7 +647,7 @@ class RatingWorkflowTests(unittest.TestCase):
         self.assertEqual({f.name.lower(): f.read_bytes() for f in flat.iterdir()},
                          {f.name.lower(): f.read_bytes() for f in grouped.glob('*/*')})
         for rating, name in [('4', 'four'), ('5', 'five')]:
-            self.assertEqual({f.suffix.lower() for f in (grouped / rating).glob(name + '.*')}, {'.jpg', '.nef'})
+            self.assertEqual({f.suffix.lower() for f in (grouped / rating).glob(name + '.*')}, {'.jpg', '.nef', '.xmp'})
         self.assertEqual({name: data for name, data in snapshot(self.root).items()
                           if Path(name).stem == 'zero'}, zero_before)
 
