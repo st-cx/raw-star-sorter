@@ -123,6 +123,16 @@ class RatingWorkflowTests(unittest.TestCase):
     def run_sort(self, *args, **kwargs):
         return run_ps(TOOLKIT / 'sort-by-rating.ps1', self.root, *args, **kwargs)
 
+    def menu(self, *keys):
+        command = ('[Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); '
+                   f'& {ps_quote(TOOLKIT / "start.ps1")} -Path {ps_quote(self.root)} -ExifToolPath {ps_quote(EXIFTOOL)}')
+        result = subprocess.run([SHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
+                                input='\n'.join([*keys, '0', '']), capture_output=True, encoding='utf-8',
+                                errors='replace', timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('操作未完成', result.stdout + result.stderr)
+        return result.stdout
+
     def metadata_photo(self, name, rating=None, *, raw_dir='3', tags=()):
         jpg = self.photo(name, rating, raw_dir=None, tags=tags)
         directory = self.root / raw_dir
@@ -651,19 +661,133 @@ class RatingWorkflowTests(unittest.TestCase):
         self.assertEqual({name: data for name, data in snapshot(self.root).items()
                           if Path(name).stem == 'zero'}, zero_before)
 
+    def test_mixed_batch_moves_rated_unpaired_nefs_and_syncs_only_the_jpg_pair(self):
+        self.metadata_photo('配对', 2, raw_dir='matched_nef')
+        unmatched = self.root / 'unmatched_tif'
+        unmatched.mkdir()
+        embedded = unmatched / '原片评分.tif'
+        Image.new('RGB', (12, 12)).save(embedded)
+        write_tags(embedded, '-XMP-xmp:Rating=3')
+        _, raw, xmp = self.metadata_photo('旁车评分', 1, raw_dir='unmatched_tif')
+        (self.root / 'matched_jpg' / '旁车评分.jpg').unlink()
+        write_tags(xmp, '-XMP-xmp:Rating=5')
+        unrated = unmatched / '未评分.tif'
+        Image.new('RGB', (12, 12)).save(unrated)
+        before = photo_snapshot(self.root)
+        _, preview = self.run_sort('-RawExt', 'tif', '-DryRun')
+        self.assertEqual((preview['Planned'], preview['Unrated']), (3, 1))
+        self.assertEqual(photo_snapshot(self.root), before)
+        _, result = self.run_sort('-RawExt', 'tif', '-SyncTags')
+        self.assertEqual(result['MovedPhotos'], 3)
+        self.assertEqual(result['Sync']['Successful'], 1)
+        self.assertTrue(unrated.is_file())
+        for source, star in ((embedded, '3'), (raw, '5'), (xmp, '5')):
+            self.assertFalse(source.exists())
+            moved = self.root / star / source.name
+            self.assertEqual(photo_snapshot(self.root)[str(moved.relative_to(self.root))],
+                             before[str(source.relative_to(self.root))])
+        self.assertEqual(read_tags(self.root / '2' / '配对.tif', '-XMP-xmp:Rating')['XMP-xmp:Rating'], 2)
+        run_ps(TOOLKIT / 'undo-last-sort.ps1', self.root)
+        self.assertTrue(all(path.exists() for path in (embedded, raw, xmp, unrated)))
+
+    def test_raw_only_menu_moves_using_sidecars_or_embedded_ratings_and_undoes(self):
+        (self.root / 'matched_jpg').rmdir()
+        (self.root / 'unmatched_nef').mkdir()
+        (self.root / '2').mkdir()
+        fixtures = [
+            ('源目录.NEF', 2, 5, '5'),
+            ('unmatched_nef/旁车无星.NEF', 4, None, '4'),
+            ('2/改星.NEF', 3, None, '3'),
+            ('matched_nef/明确零星.NEF', 4, 0, '0'),
+            ('未评分.NEF', None, None, None),
+            ('拒绝.NEF', 4, -1, None),
+        ]
+        expected = {}
+        for name, embedded, sidecar, target in fixtures:
+            raw = self.root / name
+            Image.new('RGB', (16, 12), (35, 82, 143)).save(raw, format='TIFF')
+            if embedded is not None:
+                write_tags(raw, f'-XMP-xmp:Rating={embedded}')
+            companions = [raw]
+            if sidecar is not None or raw.stem == '旁车无星':
+                xmp = raw.with_suffix('.xmp')
+                tag = f'xmp:Rating="{sidecar}"' if sidecar is not None else 'xmp:Label="Blue"'
+                xmp.write_text(
+                    '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+                    '<rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" ' + tag + '/></rdf:RDF></x:xmpmeta>',
+                    encoding='utf-8')
+                companions.append(xmp)
+            for path in companions:
+                destination = self.root / target / path.name if target else path
+                expected[str(destination.relative_to(self.root))] = path.read_bytes()
+        before = photo_snapshot(self.root)
+        _, preview = self.run_sort('-DryRun')
+        self.assertTrue(preview['RawOnly'])
+        self.assertEqual((preview['Planned'], preview['Unrated'], preview['ExplicitZero'], preview['Rejected']), (4, 1, 1, 1))
+        self.assertEqual(photo_snapshot(self.root), before)
+        preview = self.menu('2', 'Y')
+        self.assertNotIn('S  按预览移动', preview)
+        self.assertEqual({str(p.relative_to(self.root)): p.read_bytes()
+                          for p in self.root.rglob('*') if p.suffix.lower() in {'.nef', '.xmp'}}, expected)
+        _, repeat = self.run_sort('-SyncTags')
+        self.assertEqual(repeat['FilesMoved'], 0)
+        self.assertIsNone(repeat['Sync'])
+        self.assertFalse((self.root / '.raw-star-sorter' / 'metadata-backups').exists())
+        run_ps(TOOLKIT / 'undo-last-sort.ps1', self.root)
+        self.assertEqual(photo_snapshot(self.root), before)
+
     def test_menu_preview_cancel_then_execute(self):
         self.photo('菜单操作', 5)
         self.photo('菜单未打星')
-        command = ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(TOOLKIT / 'start.ps1'),
-                   '-Path', str(self.root), '-ExifToolPath', str(EXIFTOOL)]
         before = snapshot(self.root)
-        result = subprocess.run(command, input='2\n3\n\n0\n', capture_output=True, encoding='utf-8', errors='replace', timeout=45)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.menu('2', '', '2', 'S', '')
         self.assertEqual(snapshot(self.root), before)
-        result = subprocess.run(command, input='3\nY\n0\n', capture_output=True, encoding='utf-8', errors='replace', timeout=45)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        report_log = self.menu('2', 'C')
+        self.assertIn('完整清单', report_log)
+        report, = self.root.glob('星级归类清单-*.csv')
+        with report.open(encoding='utf-8-sig', newline='') as stream:
+            self.assertEqual({row['Status'] for row in csv.DictReader(stream)}, {'Planned', 'UnratedSkipped'})
+        self.assertEqual({p: v for p, v in snapshot(self.root).items() if p != report.name}, before)
+        move_log = self.menu('2', 'Y')
+        self.assertEqual(move_log.count('正在扫描照片目录'), 1)
         self.assertTrue((self.root / '5' / '菜单操作.NEF').is_file())
         self.assertTrue((self.root / 'matched_nef' / '菜单未打星.NEF').is_file())
+        self.assertFalse((self.root / '.raw-star-sorter' / 'metadata-backups').exists())
+        self.menu('T', '1', 'Y')
+        self.assertEqual({p: v for p, v in photo_snapshot(self.root).items() if p != report.name}, before)
+
+    def test_menu_merge_and_export_routes(self):
+        self.photo('four', 4, raw_dir='4')
+        self.photo('zero', 0, raw_dir='0')
+        before = snapshot(self.root)
+        selected = self.root.parent / '精选'
+        self.menu('3', '0', 'T', '0', '3', '3', '4', 'J', str(selected), 'Y')
+        self.assertEqual({p.name for p in selected.iterdir()}, {'four.jpg'})
+        self.assertEqual(snapshot(self.root), before)
+        self.menu('3', '1', '4', '', 'folders', 'Y')
+        self.assertEqual({p.name for p in (self.root / 'folders').iterdir()}, {'four.NEF', 'four.xmp'})
+        self.menu('3', '2', '', '2', 'M', 'pairs', 'Y')
+        self.assertEqual({p.name for p in (self.root / 'pairs' / '4').iterdir()}, {'four.jpg', 'four.NEF', 'four.xmp'})
+        after = snapshot(self.root)
+        self.assertEqual({p: v for p, v in after.items() if Path(p).stem == 'zero'},
+                         {p: v for p, v in before.items() if Path(p).stem == 'zero'})
+        self.assertFalse((self.root / 'matched_jpg' / 'four.jpg').exists())
+
+    def test_menu_move_still_checks_preview_after_y(self):
+        self.photo('source', 3)
+        changed = self.root / 'matched_jpg' / 'late.jpg'
+        command = ('[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); '
+                   'function Read-Host { param($Prompt) '
+                   f'[IO.File]::WriteAllText({ps_quote(changed)}, "changed"); '
+                   'Start-Sleep -Milliseconds 300; return "Y" }; '
+                   f'& {ps_quote(TOOLKIT / "sort-by-rating.ps1")} -Path {ps_quote(self.root)} '
+                   f'-ExifToolPath {ps_quote(EXIFTOOL)} -Interactive')
+        result = subprocess.run([SHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
+                                capture_output=True, encoding='utf-8', errors='replace', timeout=45)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('重新', result.stderr)
+        self.assertTrue((self.root / 'matched_nef' / 'source.NEF').is_file())
+        self.assertFalse((self.root / '3').exists())
 
 
 if __name__ == '__main__':

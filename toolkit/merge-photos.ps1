@@ -155,7 +155,7 @@ if ([IO.File]::Exists($pendingFile)) {
         $restore = $reply -eq 'R'
         if (-not $restore -and $reply -notmatch '^(y|yes|是)$') { return }
     } elseif ($Action -ne 'Move' -or ($Destination -and (Resolve-MergeDestination $Destination) -ne $pending.Destination)) {
-        throw '请从菜单 10 或 11 继续上次移动。'
+        throw '请从「3 合并与导出」重新进入合并，继续上次移动。'
     }
     $lock = Open-WorkflowLock $root
     try {
@@ -189,7 +189,7 @@ if ($Interactive) {
     $Action = switch ($answer) { 'M' { 'Move' } 'C' { 'Copy' } '' { 'Copy' } default { throw '操作请输入 C 或 M。' } }
 }
 if ($Mode -eq 'StarFolders') {
-    if ($Layout -ne 'Flat') { throw '星级目录合并使用平铺。需要分星级配对请选择菜单 11。' }
+    if ($Layout -ne 'Flat') { throw '星级目录合并使用平铺。需要给配对分星级时，请选「3 合并与导出 → 2 按星级合并同名 JPG 和 NEF」。' }
     $directories = $selectedStars
     $defaultName = '星级合并_' + ($directories -join '-')
 } else {

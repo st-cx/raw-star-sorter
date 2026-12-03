@@ -113,8 +113,8 @@ namespace RawStarSorter {
     }
     return [RawStarSorter.PreviewGuard]::new($rootPath, [string[]]$paths, $IgnoreFile)
 }
-function Confirm-PhotoReview($Guard, [string]$Message, [scriptblock]$VerifyContent) {
-    if ((Read-Host "$Message 输入 Y 执行，回车取消") -notmatch '^(y|yes|是)$') {
+function Confirm-PhotoReview($Guard, [string]$Message, [scriptblock]$VerifyContent, [switch]$AlreadyConfirmed) {
+    if (-not $AlreadyConfirmed -and (Read-Host "$Message 输入 Y 执行，回车取消") -notmatch '^(y|yes|是)$') {
         Write-Host '已取消。'
         return $false
     }
@@ -132,9 +132,14 @@ function Reset-PhotoRatingSession([hashtable]$Session) {
     $Session.Clear()
 }
 function Read-PhotoJpgRatings($Files, [string]$ExifToolPath, [string]$PickExt = 'jpg') {
+    $expectedType = if ($PickExt -in 'jpg', 'jpeg') { 'JPEG' } else { '' }
+    Read-PhotoRatings $Files $ExifToolPath 'JPG/JPEG' $expectedType
+}
+function Read-PhotoRatings($Files, [string]$ExifToolPath, [string]$InputLabel, [string]$ExpectedType = '') {
     $ratings = @{}
     if (-not $Files.Count) { return $ratings }
-    Write-Host "正在读取 $($Files.Count) 个 JPG/JPEG 的已保存星级。"
+    Write-Host "正在读取 $($Files.Count) 个 $InputLabel 的已保存星级。"
+    $progress = "读取 $InputLabel 星级"
     if ($ExifToolPath) { $tool = (Get-Item -LiteralPath $ExifToolPath).FullName }
     elseif ([IO.File]::Exists((Join-Path $PSScriptRoot 'tools\exiftool\exiftool.exe'))) {
         $tool = Join-Path $PSScriptRoot 'tools\exiftool\exiftool.exe'
@@ -169,7 +174,7 @@ function Read-PhotoJpgRatings($Files, [string]$ExifToolPath, [string]$PickExt = 
         $errorTask = $process.StandardError.ReadToEndAsync()
         $readTimer = [Diagnostics.Stopwatch]::StartNew()
         while (-not $process.WaitForExit(1500)) {
-            Write-Progress -Activity '读取 JPG 星级' -Status ("ExifTool 正在读取 {0} 个文件，已用 {1:N0} 秒" -f $Files.Count, $readTimer.Elapsed.TotalSeconds)
+            Write-Progress -Activity $progress -Status ("ExifTool 正在读取 {0} 个文件，已用 {1:N0} 秒" -f $Files.Count, $readTimer.Elapsed.TotalSeconds)
         }
         $output = $outputTask.GetAwaiter().GetResult()
         $errors = $errorTask.GetAwaiter().GetResult()
@@ -182,8 +187,8 @@ function Read-PhotoJpgRatings($Files, [string]$ExifToolPath, [string]$PickExt = 
                 throw "照片读取失败，未移动任何文件：$($entry.SourceFile)"
             }
             $sourcePath = [IO.Path]::GetFullPath([string]$entry.SourceFile)
-            if ($pickExt -in @('jpg', 'jpeg') -and $entry.'File:FileType' -ne 'JPEG') {
-                throw "文件不是有效的 JPG/JPEG，未移动任何文件：$sourcePath"
+            if ($ExpectedType -and $entry.'File:FileType' -ne $ExpectedType) {
+                throw "文件不是有效的 $InputLabel，未移动任何文件：$sourcePath"
             }
             if ($ratings.ContainsKey($sourcePath)) { throw "ExifTool 返回重复照片：$sourcePath" }
             $property = $entry.PSObject.Properties['XMP-xmp:Rating']
@@ -216,12 +221,35 @@ function Read-PhotoJpgRatings($Files, [string]$ExifToolPath, [string]$PickExt = 
             }
             finally { $process.Dispose() }
         }
-        Write-Progress -Activity '读取 JPG 星级' -Completed
+        Write-Progress -Activity $progress -Completed
         [IO.File]::Delete($argumentFile)
     }
 }
+function Read-PhotoRawRatings($Files, $Sidecars, [string]$ExifToolPath) {
+    $ratings = @{}
+    $sidecarRatings = @{}
+    if ($Sidecars.Count) {
+        $sidecarRatings = Read-PhotoRatings $Sidecars $ExifToolPath 'XMP' 'XMP'
+    }
+    $sidecarByBase = @{}
+    foreach ($sidecar in $Sidecars) { $sidecarByBase[$sidecar.BaseName] = $sidecar }
+    $embedded = [Collections.Generic.List[IO.FileInfo]]::new()
+    foreach ($file in $Files) {
+        $sidecar = $sidecarByBase[$file.BaseName]
+        if ($sidecar -and $sidecarRatings[$sidecar.FullName].Source -ne '未评分') {
+            $ratings[$file.FullName] = [pscustomobject]@{ Rating = $sidecarRatings[$sidecar.FullName].Rating; Source = '同名 XMP' }
+        } else { $embedded.Add($file) }
+    }
+    $embeddedRatings = Read-PhotoRatings $embedded $ExifToolPath 'RAW'
+    foreach ($key in $embeddedRatings.Keys) {
+        $entry = $embeddedRatings[$key]
+        if ($entry.Source -ne '未评分') { $entry.Source = 'RAW 内嵌 ' + $entry.Source }
+        $ratings[$key] = $entry
+    }
+    return $ratings
+}
 function Get-SessionPhotoRatings([hashtable]$Session, [string]$Directory, [string]$Extension,
-        [string]$Tool, $Files, [scriptblock]$ReadRatings) {
+        [string]$Tool, $Files, [scriptblock]$ReadRatings, [string[]]$WatchDirectories = @(), [string]$Label = 'JPG') {
     $guard = $Session['Guard']
     if ($guard -and $Session['Directory'] -eq $Directory -and $Session['Extension'] -eq $Extension -and
         $Session['Tool'] -eq $Tool -and $guard.IsCurrent()) {
@@ -233,16 +261,16 @@ function Get-SessionPhotoRatings([hashtable]$Session, [string]$Directory, [strin
                 $requested[$file.FullName] = $cached[$file.FullName]
             }
             if ($requested.Count -eq $Files.Count) {
-                Write-Host "已复核 JPG 目录，沿用本次菜单读取的 $($Files.Count) 张照片星级。"
+                Write-Host "已复核 $Label 目录，沿用本次菜单读取的 $($Files.Count) 张照片星级。"
                 return $requested
             }
         }
     }
     Reset-PhotoRatingSession $Session
-    $guard = Start-PhotoReview $Directory
+    $guard = Start-PhotoReview $Directory $WatchDirectories
     try {
         $ratings = & $ReadRatings
-        if (-not $guard.IsCurrent()) { throw '读取期间 JPG 目录发生变化。请保存完照片元数据后重新选择此项。' }
+        if (-not $guard.IsCurrent()) { throw "读取期间 $Label 目录发生变化。请保存完照片元数据后重新选择此项。" }
         if ($guard.HasNotifications) {
             $Session['Directory'] = $Directory
             $Session['Extension'] = $Extension

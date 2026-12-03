@@ -2,46 +2,46 @@
 
 English · [简体中文](README.zh-CN.md) · [Download](https://github.com/st-cx/raw-star-sorter/releases/latest)
 
-Rate JPEGs in Adobe Bridge, Lightroom, or Camera Raw, then organize their matching RAW files and XMP sidecars into `0`–`5` star folders. JPEGs stay in place during rating-based organization. Menus 10 and 11 let you copy or move photos into a new combined folder.
+Rate your JPEGs or RAW files in Bridge, Lightroom, or Camera Raw and save their metadata. This Windows toolkit organizes RAW files and existing XMP sidecars into folders named `0` through `5`. The menu defaults to Nikon NEF. Script options also support other RAW extensions.
 
-A local Windows toolkit, defaulting to Nikon NEF with other RAW extensions available through script options. Photos never leave your computer; the scripts make no network requests.
+## Start with your photo batch
 
-## Choosing between menu 3 and menu 4
+Drag the batch folder onto `00-选片工具.bat` or double-click the launcher to select a folder. The console presents three everyday actions.
 
-Drag the photo batch folder onto `00-选片工具.bat`. Use **1** for loose NEF/JPEG pairs. After matching, rate the files in `matched_jpg` and save their metadata to the JPEGs.
-
-| Menu | Use it for | Effect |
+| Home screen | When to use it | What happens |
 | --- | --- | --- |
-| **2** | Inspect the plan | Shows totals and up to 20 planned photo groups. Use **5** for the full CSV. |
-| **3** | Organize the originals | Moves each eligible RAW and existing XMP to its JPEG's star folder. JPEGs stay in place. |
-| **4** | Also see the ratings and tags in RAW editors | Includes the moves in 3, prepares first backups, then writes the supported ratings and tags to RAW and existing XMP files. Eligible photos already in the correct folder also participate. |
+| **1 Prepare ratings** | You have loose JPEG and NEF pairs | Preview and confirm matching. Rate the JPEGs in `matched_jpg` and save the ratings to disk. |
+| **2 Organize by rating** | You have rated JPEGs, NEFs or a mixture of both | Read one plan, see the counts and sample moves, then choose what to do. A RAW-only shoot can start here. |
+| **3 Merge and export** | You need photos in a delivery folder | Combine existing star folders, collect same-name pairs, or copy selected photos above a rating threshold. |
 
-Both 3 and 4 show a preview. Type Y to proceed or press Enter to cancel. **6** restores file positions. The metadata written by 4 is retained. Use **H** to see a short guide in the menu.
+### Use the rating preview
 
-Use **C** for a read-only check of already organized photos. Menu 4 and C check each eligible RAW and existing XMP separately. For JPEGs whose synced fields consist solely of an explicit Adobe XMP rating, the tool can skip a target with matching XMP rating and rating percentage. Additional source tags and ambiguous metadata use the full writer. Targets that need a write and are read-only or already have an ExifTool temporary file are reported as blocked. The per-photo CSV records independent `RawStatus` and `SidecarStatus` values. The preview shows candidate counts, and confirmation is followed by the measured counts of matching, pending and blocked files.
+- **Y** moves eligible RAW files and their existing XMP companions into the correct star folders. JPEGs stay in place. Enter returns to the home screen.
+- **S** is offered when eligible JPEG pairs exist. Confirm with **Y** to organize the RAW files and synchronize the paired JPEG ratings and tags. Already organized pairs also qualify. The tool backs up targets that need writing.
+- **C** saves the displayed plan as a new CSV in the batch folder and returns home.
+- Unpaired RAW files participate alongside paired photos. The scan covers the batch root, `matched_nef`, `unmatched_nef` and the numbered folders. A saved rating in the existing same-name XMP takes precedence over the embedded RAW rating. An explicit zero goes to `0`. Missing ratings stay in place by default and rejected photos are skipped. Loose JPEG/NEF pairs at the root are flagged for preparation with **1**.
 
-The tool shows scan activity immediately. Within an open menu, options 2, 3, 4, 5, and 7 can reuse ratings while the monitored JPEG directory is unchanged. Changes trigger a fresh read. Confirmation checks the source and destination directories before using the displayed plan. On file systems without change notifications, the tool verifies the data for the operation again. First-time metadata backups copy complete originals and their duration depends on the total file size and disk speed.
+### Merge and export
 
-The independent BAT numbers differ from the main menu. **03/04** preview or execute organization. **05/06** preview or execute organization with tag writing. **04/06** execute directly. The menu skips JPEGs without a saved rating by default. The standalone sort launchers default to treating them as zero and accept `-UnratedAction Skip`.
+| After choosing 3 | Inputs | Destination |
+| --- | --- | --- |
+| **1 Combine star folders** | Top-level JPEG, NEF and XMP files in the selected folders | One flat folder. Enter selects stars 1–5. Lists and ranges such as `4,5` or `2-4` are supported. |
+| **2 Collect matching JPEG and NEF files** | Same-name pairs in the batch root, matching folders and star folders, with existing XMP companions | Select ratings first. Enter defaults to 1–5 and leaves zero-star photos in place. Choose `1` for a flat folder or `2` for one folder per rating. |
+| **3 Export selected copies** | Explicitly rated photos at or above a minimum rating, default 4 | Copy JPEG, RAW with existing XMP, or both to a new folder. Prior star organization is optional. |
 
-## Other features
+Both merges ask for copy (**C**, the default) or move (**M**) each time. Choose a new destination, review the counts and enter **Y**. A cross-volume move verifies SHA-256 before releasing each source. After an interruption, enter **3 → 1** or **3 → 2** in the same batch and choose **Y** to resume. **R** restores the files while the destination is still unpublished.
 
-**10 combines existing star folders.** Press Enter for stars 1–5 or enter a range or list such as `2-4` or `1,3,5`. The new directory contains the top-level JPEG, NEF and XMP files from the selected folders. Zero-star photos, subdirectories, backups and ExifTool temporary files stay in place.
+Both pair layouts apply the same filter. A pair stays in place if either file is already in an unselected star folder. Otherwise the saved JPEG rating determines inclusion. A missing rating falls back to the numeric folder containing the NEF, then the JPEG. An XMP beside the NEF takes precedence over another unique same-name XMP in scope. Choose **A** at the rating prompt for all pairs. The flat layout then pairs by name alone. The grouped layout places zero-rated, unrated and rejected photos in `0`, `未评分` and `拒绝`.
 
-**11 brings matching JPEG and NEF files together.** Select ratings first. Enter defaults to **1–5 stars**. A range such as `2-4` or a list such as `4,5` selects a subset. Then choose **1** to put the selected pairs together or **2** to create one folder per rating. The preview shows how many pairs and files are included and how many are skipped.
+### Tools and settings
 
-Both layouts use the same selection. A pair stays in place if its JPEG or NEF is already in an unselected star folder. The saved JPEG rating must be in range. A missing rating falls back to the numeric folder of the NEF, then the JPEG. An explicit zero stays in place with a 1–5 selection. An XMP next to the NEF takes precedence, followed by a unique same-name XMP in scope. Sidecars in unselected star folders and unpaired photos stay in place.
+Open **T** on the home screen. Choose **1** to undo the most recent rating-based move, **2** to check tag synchronization for organized pairs, **3** to gather `_original` backups, **4** to set the missing-rating policy, **5** to change batches or **H** for help. Submenu **0** returns home and home **0** exits.
 
-Enter **A** at the rating prompt to include all pairs. A flat merge of all pairs uses filenames only. The grouped layout places zero-rated, unrated and rejected photos in `0`, `未评分` and `拒绝` respectively. Scripts calling `merge-photos.ps1 -Mode Pairs` can pass `-Stars '4,5'` or `-Stars '1-5'` for either layout. Omitting `-Stars` on a non-interactive call keeps the previous all-pairs behavior.
+The home screen does not scan metadata. The rating preview shows up to 20 photo groups. Confirmation uses the displayed plan and checks for changes to its sources and destinations. Where file change notifications are unavailable, the tool rechecks the underlying data. Valid cached ratings can be reused within the same menu session.
 
-Both menus ask each time. Choose **C** to copy or **M** to move, enter a new destination or accept the suggested name, then check the preview and type **Y**. Enter defaults to copying at the action prompt and cancels at confirmation. Moves between volumes verify SHA-256 before releasing original storage. If a move is interrupted, select 10 or 11 in the same batch. Use **Y** to resume or **R** to restore files while the destination is still unpublished. Menu 6 continues to undo rating-based organization only.
+For a JPEG whose only sync field is an explicit Adobe XMP rating, matching rating and rating percentage allow a target to be skipped. Other tags or ambiguous metadata use the full writer. Read-only targets that need writing and targets blocked by an ExifTool temporary file are reported per file. The results CSV records independent `RawStatus` and `SidecarStatus` values. The first backup copies a complete original.
 
-- **Guided menu:** double-click to select a folder, or drag a folder onto the launcher. Preview changes and type Y to proceed.
-- **One rating snapshot:** organization and optional metadata synchronization use the same JPEG ratings, so an old folder name cannot override a new rating.
-- **Undo:** persistent local move history, successive undo, and recovery after interruption.
-- **Complete CSV plan:** all photos, rating sources, current paths, planned destinations, and skip reasons.
-- **Missing versus zero ratings:** the menu skips missing ratings by default; explicit zero remains a valid rating.
-- **Selected copies:** export JPEGs, RAW+XMP, or both above a chosen star threshold without moving originals.
+The standalone BAT filenames keep their own numbering. **03 / 04** preview or execute the moves. **05 / 06** preview or execute organization with metadata synchronization. The standalone execution launchers run directly. They place unrated paired JPEGs in zero by default and skip unrated unpaired RAWs. Use `-UnratedAction Skip` to skip all unrated photos.
 
 ## Setup
 
@@ -64,25 +64,11 @@ Requires Windows PowerShell 5.1 or 7 and [ExifTool](https://exiftool.org/). BAT 
 
 Upgrading from v1.0: replace toolkit scripts, preserving `tools/exiftool` and all photos. Main menu numbers have changed. Older numbered BAT launchers remain available; 05/06 now preview or execute organization plus synchronization, and 07 undoes the last organization.
 
-## Everyday workflow
-
-The menu and console messages are in Chinese. The menu numbers are:
-
-1. **Initial matching:** preview, then move matching RAW/JPEG files into `matched_nef` / `matched_jpg`. RAW files without matching JPEGs go to `unmatched_nef`. XMP follows RAW. Only the selected directory level is scanned.
-2. **Preview organization:** rate the JPEGs in `matched_jpg` using Adobe software and save metadata to the files first. Lightroom catalog-only ratings cannot be read.
-3. **Organize RAW/XMP:** preview, confirm, and move files into the appropriate star folders. Repeat after saving new JPEG ratings.
-4. **Organize and sync tags:** first organize, then write the captured ratings and selected JPEG metadata to eligible RAW files and existing sidecars. Rejected, missing-RAW, and skipped unrated photos are excluded.
-5. **Export the complete CSV plan.**
-6. **Undo the last star organization**, after preview.
-7. **Copy selected photos** to a new destination.
-8. **Toggle missing-rating handling:** skip / treat as zero.
-9. **Choose another photo folder.** Use **0** to exit.
-10. **Combine selected star folders** into one flat directory.
-11. **Select ratings and collect matching JPEG and NEF files** into one directory or one directory per selected rating.
+## Batch folders
 
 ```text
 photo-batch/
-  matched_jpg/       JPEG rating sources for menus 3 and 4
+  matched_jpg/       JPEG rating sources for organization
   matched_nef/       RAW/XMP awaiting organization or skipped
   unmatched_nef/     RAW files without a JPEG match
   0/ ... 5/         Organized RAW/XMP files
@@ -101,13 +87,13 @@ Matching uses the same base filename, not capture time or image similarity.
 | Rejected `-1` | Skip; never delete or reverse an earlier organization. |
 | Invalid rating, corrupt JPEG, ambiguous filename, destination conflict | Stop before moving. |
 
-`XMP-xmp:Rating` takes precedence, with `IFD0:Rating` as fallback. Only embedded JPEG metadata is read. Lightroom catalogs, RAW ratings, external XMP ratings, flags, and color labels are not rating sources.
+Paired photos use saved JPEG metadata, with `XMP-xmp:Rating` preferred over `IFD0:Rating`. Unpaired RAW photos use the existing same-name XMP, then the embedded RAW tags in the same order. Save ratings to disk before organizing.
 
 CSV `Status` values: `Planned`, `AlreadySorted`, `UnratedSkipped`, `Rejected`, and `MissingRaw`. `RatingSource` distinguishes Adobe XMP, EXIF, and missing metadata (`未评分`). This CSV is a **pre-execution plan**, not a completion receipt. Ordinary previews do not write files. Explicit report export creates only a new CSV and refuses to overwrite an existing file.
 
 ## Undo and interruption
 
-Menu **6** reverses the most recent star organization that has not been undone. Repeat to step back through older operations. All reverse destinations are checked first; occupied original paths, missing files, or paths outside the batch stop undo without overwriting. Interrupted undo can be retried.
+**T → 1** reverses the most recent star organization that has not been undone. Repeat to step back through older operations. All reverse destinations are checked first; occupied original paths, missing files, or paths outside the batch stop undo without overwriting. Interrupted undo can be retried.
 
 - Undo restores **RAW/XMP locations only**, retaining current contents and later edits.
 - Initial matching, metadata edits, and selected copies are not undone. Newly created empty star folders remain.
@@ -120,7 +106,7 @@ Move history is not a photo backup. Keep independent backups of important origin
 
 ## Export selected copies
 
-Menu **7** asks for the minimum rating (default 4), JPEG / RAW+XMP / both, and a **new, nonexistent** destination folder. Its parent folder must already exist. Preview, confirm, and copy; prior star organization is not required. Only explicitly rated photos qualify. JPEG-only mode can export photos without a RAW match.
+**3 → 3** asks for the minimum rating (default 4), JPEG / RAW+XMP / both, and a **new, nonexistent** destination folder. Its parent folder must already exist. Preview, confirm, and copy; prior star organization is not required. Only explicitly rated photos qualify. JPEG-only mode can export photos without a RAW match.
 
 Copies are staged in a unique sibling directory; the final destination appears only after every copy succeeds. On failure, the temporary copy directory is reported for inspection and cleanup. Source files are unchanged. This feature does not resize, convert, or watermark images.
 
@@ -159,7 +145,7 @@ Organization moves files only unless `-SyncTags` is specified. Synchronization c
 
 The integrated entry preserves target values for fields absent in the JPEG, stores first backups centrally before writing any metadata, writes a per-photo result CSV, and retains modification timestamps after confirmed success. The CSV includes `RawBackup` and `SidecarBackup` paths. The advanced `sync-tags-to-nef.ps1` retains its legacy defaults: clear missing fields and omit backups. Add `-KeepMissingTags -CentralBackup` for centralized backups, or `-KeepBackup` for adjacent backups; these backup switches are mutually exclusive. Other options include `-SkipSidecars`, `-BatchSize`, and `-RatingFromFolder`. **Only explicit `-RatingFromFolder` uses folder names as ratings.**
 
-Local update (2026-11-07; not a new online release): menu **B** and `08-整理原文件备份.bat` preview and collect existing `_original` backups. Recognized photo/XMP backups with an existing adjacent working file move to `metadata-backups/first`. Collisions go into a unique `imported` directory without replacing previous backups. A CSV records both paths. Missing working files and linked directories are skipped. This preserves backup data and does not reclaim disk space. Refresh Bridge after archiving; recursive views must exclude `.raw-star-sorter`. Undo restores photo positions only, not metadata. For manual recovery, copy a backup into a separate recovery folder and remove its final `_original` suffix before inspecting it.
+**T → 3** and `08-整理原文件备份.bat` preview and collect existing `_original` backups. Recognized photo/XMP backups with an existing adjacent working file move to `metadata-backups/first`. Collisions go into a unique `imported` directory without replacing previous backups. A CSV records both paths. Missing working files and linked directories are skipped. This preserves backup data and does not reclaim disk space. Refresh Bridge after archiving; recursive views must exclude `.raw-star-sorter`. Undo restores photo positions only, not metadata. For manual recovery, copy a backup into a separate recovery folder and remove its final `_original` suffix before inspecting it.
 
 `star-folder-swap.ps1` remains available for the old workflow with manually relocated JPEGs; the new menu does not use it.
 

@@ -244,7 +244,7 @@ function Complete-MergeMove($Journal) {
         try { [IO.File]::Delete([IO.Path]::Combine($output,$token)) }
         catch { Write-Warning "移动已完成，目标中仍有本次进度标记：$token" }
     } catch {
-        Write-Warning "移动进度保存在 $pendingFile。处理提示后，回到同一批次选 10 或 11 继续。"
+        Write-Warning "移动进度保存在 $pendingFile。处理提示后，回到同一批次的「3 合并与导出」，重新进入合并即可继续。"
         throw
     } finally { Write-Progress -Activity '移动合并文件' -Completed }
 }

@@ -3,121 +3,163 @@
 param([string]$Path = '', [string]$ExifToolPath = '')
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'workflow-common.ps1')
+
 function Select-PhotoFolder {
     Add-Type -AssemblyName System.Windows.Forms
     $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dialog.Description = '选择照片批次根目录（包含 matched_jpg 和 RAW 的目录）'
+    $dialog.Description = '选择整批照片所在的文件夹'
     try { if ($dialog.ShowDialog() -eq 'OK') { return $dialog.SelectedPath } }
     finally { $dialog.Dispose() }
-    return ''
 }
-function Confirm-Action([string]$Message) { return (Read-Host "$Message 输入 Y 执行，回车取消") -match '^(y|yes|是)$' }
+
+function Read-MenuChoice([string]$Prompt, [string[]]$Choices) {
+    while ($true) {
+        $reply = Read-Host $Prompt
+        if ([string]::IsNullOrWhiteSpace($reply)) { return '0' }
+        $reply = $reply.Trim()
+        if ($reply -in $Choices) { return $reply }
+        Write-Host ("可选输入为 " + ($Choices -join '、'))
+    }
+}
+
+function Confirm-Action([string]$Message) {
+    return (Read-Host "$Message 输入 Y 执行，回车取消") -match '^(y|yes|是)$'
+}
+
+function Show-SyncStatus([hashtable]$Batch) {
+    $plan = & (Join-Path $PSScriptRoot 'sort-by-rating.ps1') @Batch -PlanOnly
+    if ($plan.RawOnly) {
+        Write-Host '当前没有已配对的 JPG 可核对。选择「2 按星级整理」可查看 NEF 的评分。'
+        return
+    }
+    $ratings = @{}
+    foreach ($item in $plan.Items) {
+        if ($item.Jpg -and $item.Status -eq 'AlreadySorted') { $ratings[$item.BaseName] = $item.Rating }
+    }
+    if ($plan.Groups.Count) { Write-Host "另有 $($plan.Groups.Count) 组待整理。回到主菜单选 2，可预览后归类。" }
+    if (-not $ratings.Count) {
+        Write-Host '当前没有已归类且符合评分策略的配对可核对。'
+        return
+    }
+    $check = & (Join-Path $PSScriptRoot 'sync-tags-to-nef.ps1') -Path $Batch.Path -ExifToolPath $Batch.ExifToolPath -CentralBackup -KeepMissingTags -RatingOverrides $ratings -CheckSync -PassThru
+    if ($check.BlockedTargets) {
+        $blocked = @($check.TargetResults | Where-Object { $_.RawStatus -eq 'Blocked' -or $_.SidecarStatus -eq 'Blocked' })
+        foreach ($row in ($blocked | Select-Object -First 20)) {
+            Write-Warning ("{0}  {1}" -f [IO.Path]::GetFileName($row.Jpg), $row.Detail)
+        }
+        if ($blocked.Count -gt 20) { Write-Host "共有 $($blocked.Count) 组受阻，这里列出前 20 组。" }
+    }
+}
+
+function Invoke-DeliveryMenu([hashtable]$Batch) {
+    Write-Host '合并与导出' -ForegroundColor Cyan
+    Write-Host @'
+1  合并星级文件夹里的照片到一个目录
+2  按星级合并同名 JPG 和 NEF，可全部放一起或分星级
+3  按最低星级复制精选，可只选 JPG 或 NEF
+0  返回主菜单
+'@
+    $choice = Read-MenuChoice '选择交付方式' @('1','2','3','0')
+    if ($choice -eq '0') { return }
+    $options = @{ Path = $Batch.Path; ExifToolPath = $Batch.ExifToolPath; RatingSession = $Batch.RatingSession }
+    if ($choice -in '1','2') {
+        $mode = if ($choice -eq '1') { 'StarFolders' } else { 'Pairs' }
+        & (Join-Path $PSScriptRoot 'merge-photos.ps1') @options -Mode $mode -Interactive
+        return
+    }
+    $minimum = Read-Host '最低星级 0-5（回车为 4）'
+    if (-not $minimum) { $minimum = '4' }
+    if ($minimum -notmatch '^[0-5]$') { throw '请输入 0-5。' }
+    $format = Read-Host '复制格式 J=JPG、R=NEF 和已有 XMP、B=两者（回车为 B）'
+    $formatName = switch ($format) {
+        'J' { 'Jpg' }
+        'R' { 'Raw' }
+        { $_ -in '', 'B' } { 'Both' }
+        default { throw '请输入 J、R 或 B。' }
+    }
+    $destination = ([string](Read-Host '新导出文件夹的完整路径（回车返回主菜单）')).Trim().Trim('"')
+    if ($destination) {
+        & (Join-Path $PSScriptRoot 'export-selected.ps1') @options -Destination $destination -MinRating ([int]$minimum) -Format $formatName -Review
+    }
+}
+
+function Invoke-ToolsMenu([hashtable]$Batch) {
+    $policy = if ($Batch.UnratedAction -eq 'Skip') { '留在原处' } else { '归入 0 星' }
+    Write-Host '工具与设置' -ForegroundColor Cyan
+    Write-Host @"
+1  撤销上次按星级移动
+2  只读核对已归类照片的 JPG 标签同步状态
+3  收纳照片旁的 _original 备份
+4  未评分照片的处理方式（当前为$policy）
+5  更换照片目录
+H  使用说明
+0  返回主菜单
+"@
+    switch (Read-MenuChoice '选择工具' @('1','2','3','4','5','H','0')) {
+        '1' {
+            & (Join-Path $PSScriptRoot 'undo-last-sort.ps1') -Path $Batch.Path -DryRun
+            if (Confirm-Action '还原上次按星级移动的文件位置。') {
+                & (Join-Path $PSScriptRoot 'undo-last-sort.ps1') -Path $Batch.Path
+            }
+        }
+        '2' { Show-SyncStatus $Batch }
+        '3' {
+            $preview = & (Join-Path $PSScriptRoot 'organize-backups.ps1') -Path $Batch.Path -DryRun -PassThru
+            if ($preview.Planned -and (Confirm-Action '将原位备份集中收纳到本批次的备份目录。')) {
+                & (Join-Path $PSScriptRoot 'organize-backups.ps1') -Path $Batch.Path
+            }
+        }
+        '4' {
+            Write-Host '仅影响没有保存评分的照片。明确的 0 星始终归入 0，拒绝标记跳过。'
+            $setting = Read-MenuChoice '1 留在原处，2 归入 0 星，0 返回' @('1','2','0')
+            if ($setting -eq '1') { $Batch.UnratedAction = 'Skip'; Write-Host '未评分照片将留在原处。' }
+            if ($setting -eq '2') { $Batch.UnratedAction = 'Zero'; Write-Host '未评分照片将归入 0 星。' }
+        }
+        '5' {
+            $selected = Select-PhotoFolder
+            if ($selected) { Reset-PhotoRatingSession $Batch.RatingSession; $Batch.Path = $selected }
+        }
+        'H' {
+            Write-Host @'
+JPG 和 NEF 混在一起时，先选 1 配对，在 matched_jpg 给 JPG 打星并保存到文件。
+只有 NEF 时，直接给 NEF 打星并保存，再选 2。混拍时，未配对的 NEF 也按自身评分整理。
+选 2 先看预览。Y 移动原片和已有 XMP，S 可额外同步配对 JPG 的星级和标签，C 保存完整清单。
+选 3 合并或导出。两种合并都可选复制或移动。合并同名配对默认只选 1–5 星，0 星留在原处。
+需要还原星级移动时选 T → 1。标签写入前的原文件在本批次 .raw-star-sorter 的备份目录中。
+'@
+        }
+    }
+}
+
 if (-not $Path) { $Path = Select-PhotoFolder }
 if (-not $Path) { return }
-$Path = (Get-Item -LiteralPath $Path.Trim('"')).FullName
-if (-not [IO.Directory]::Exists($Path)) { throw '请选择照片文件夹。' }
-$unratedAction = 'Skip'
-$ratingSession = @{}
+$folder = Get-Item -LiteralPath $Path.Trim('"')
+if (-not $folder.PSIsContainer -or $folder.PSProvider.Name -ne 'FileSystem') { throw '请选择照片文件夹。' }
+$batch = @{ Path = $folder.FullName; ExifToolPath = $ExifToolPath; UnratedAction = 'Skip'; RatingSession = @{} }
 try {
     while ($true) {
-        Write-Host "`nRAW 星级归档工具 · 照片：$Path" -ForegroundColor Cyan
-        Write-Host "未打星的 JPG 当前按「$(if ($unratedAction -eq 'Skip') { '跳过' } else { '归入 0 星' })」处理。已保存 0 星的归入 0。"
+        Write-Host ''
+        Write-Host "选片工具  $($batch.Path)" -ForegroundColor Cyan
         Write-Host @'
-1  首次匹配同名 NEF、JPG 和 XMP，分到 matched 文件夹
-2  只看 JPG 星级和预计移动数量
-3  按 JPG 星级移动 RAW 和已有 XMP 到 0～5 文件夹
-4  按星级归类，再核对并同步 RAW 和已有 XMP 的星级、标签
-5  导出所有 JPG 的归类计划 CSV
-6  撤销上次星级归类，还原 RAW 和 XMP 的位置
-7  按最低星级复制精选照片到新文件夹
-8  切换未打星 JPG 的处理方式
-9  更换照片目录
-10 合并所选 1～5 星文件夹到一个目录
-11 按所选星级合并同名 JPG 和 NEF，可平铺或分星级
-B  收纳照片旁的 _original 备份
-C  只读核对已归类照片的同步状态
-H  查看操作说明                         0  退出
+1  准备评级     配对同名 JPG 和 NEF，只拍 NEF 可跳过
+2  按星级整理   预览并移动已评级的 NEF，含未配对原片
+3  合并与导出   合并星级文件夹、收集同名配对或复制精选
+
+T  工具与设置   撤销、核对、更换目录         0  退出
 '@
-        $choice = Read-Host '请选择'
-        if ($choice -eq '0') { return }
-        $options = @{ Path = $Path; ExifToolPath = $ExifToolPath; UnratedAction = $unratedAction; RatingSession = $ratingSession }
         try {
-            switch ($choice) {
-                '1' { & (Join-Path $PSScriptRoot 'photo-sort.ps1') -Path $Path -Review }
-                '2' { & (Join-Path $PSScriptRoot 'sort-by-rating.ps1') @options -DryRun }
-                { $_ -in '3', '4' } {
-                    & (Join-Path $PSScriptRoot 'sort-by-rating.ps1') @options -Review -SyncTags:($choice -eq '4')
+            switch (Read-MenuChoice '请选择' @('1','2','3','T','0')) {
+                '0' { return }
+                '1' {
+                    $match = & (Join-Path $PSScriptRoot 'photo-sort.ps1') -Path $batch.Path -Review -PassThru
+                    if ($match) { Write-Host '配对照片在 matched_jpg 给 JPG 打星，单独 NEF 直接打星。保存评级后回到这里选 2。' }
                 }
-                '5' {
-                    $report = Join-Path $Path ('星级归类清单-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.csv')
-                    & (Join-Path $PSScriptRoot 'sort-by-rating.ps1') @options -DryRun -ReportPath $report
-                }
-                '6' {
-                    & (Join-Path $PSScriptRoot 'undo-last-sort.ps1') -Path $Path -DryRun
-                    if (Confirm-Action '撤销上次星级归类。') { & (Join-Path $PSScriptRoot 'undo-last-sort.ps1') -Path $Path }
-                }
-                '7' {
-                    $minimum = Read-Host '最低星级 0-5（回车为 4）'
-                    if (-not $minimum) { $minimum = '4' }
-                    if ($minimum -notmatch '^[0-5]$') { throw '请输入 0-5。' }
-                    $format = Read-Host '复制格式 J=JPG、R=RAW+XMP、B=两者（回车为 B）'
-                    $formatName = switch ($format.ToUpperInvariant()) { 'J' { 'Jpg' }; 'R' { 'Raw' }; '' { 'Both' }; 'B' { 'Both' }; default { throw '请输入 J、R 或 B。' } }
-                    $destination = (Read-Host '输入新的导出文件夹完整路径').Trim('"')
-                    $exportOptions = @{ Path = $Path; ExifToolPath = $ExifToolPath; Destination = $destination; MinRating = [int]$minimum; Format = $formatName; RatingSession = $ratingSession }
-                    & (Join-Path $PSScriptRoot 'export-selected.ps1') @exportOptions -Review
-                }
-                '8' { $unratedAction = if ($unratedAction -eq 'Skip') { 'Zero' } else { 'Skip' } }
-                '9' {
-                    $selected = Select-PhotoFolder
-                    if ($selected) { Reset-PhotoRatingSession $ratingSession; $Path = $selected }
-                }
-                { $_ -in '10','11' } {
-                    $mode = if ($choice -eq '10') { 'StarFolders' } else { 'Pairs' }
-                    & (Join-Path $PSScriptRoot 'merge-photos.ps1') -Path $Path -Mode $mode -Interactive -ExifToolPath $ExifToolPath -RatingSession $ratingSession
-                }
-                'B' {
-                    $preview = & (Join-Path $PSScriptRoot 'organize-backups.ps1') -Path $Path -DryRun -PassThru
-                    if ($preview.Planned -and (Confirm-Action '将备份集中收纳，照片内容不变；这不会释放磁盘空间。')) {
-                        & (Join-Path $PSScriptRoot 'organize-backups.ps1') -Path $Path
-                    }
-                }
-                'C' {
-                    $plan = & (Join-Path $PSScriptRoot 'sort-by-rating.ps1') @options -PlanOnly
-                    $ratings = @{}
-                    foreach ($item in $plan.Items) {
-                        if ($item.Status -eq 'AlreadySorted') { $ratings[$item.BaseName] = $item.Rating }
-                    }
-                    if ($plan.Groups.Count) { Write-Host "另有 $($plan.Groups.Count) 组待归类。选 4 可归类后同步。" }
-                    if ($ratings.Count) {
-                        $check = & (Join-Path $PSScriptRoot 'sync-tags-to-nef.ps1') -Path $Path -ExifToolPath $ExifToolPath -CentralBackup -KeepMissingTags -RatingOverrides $ratings -CheckSync -PassThru
-                        if ($check.BlockedTargets) {
-                            $blocked = @($check.TargetResults | Where-Object { $_.RawStatus -eq 'Blocked' -or $_.SidecarStatus -eq 'Blocked' })
-                            foreach ($row in ($blocked | Select-Object -First 20)) {
-                                Write-Warning ("{0}  {1}" -f [IO.Path]::GetFileName($row.Jpg),$row.Detail)
-                            }
-                            if ($blocked.Count -gt 20) { Write-Host "共有 $($blocked.Count) 组受阻，这里列出前 20 组。" }
-                        }
-                    } else { Write-Host '当前没有已归类且符合评分策略的照片可核对。' }
-                }
-                { $_ -in 'H', '?' } {
-                    Write-Host @'
-第一次使用，选 1 将同名 NEF 和 JPG 配成对。打开 matched_jpg 给 JPG 打星，再把元数据保存到 JPG。
-只想把原片分到星级文件夹，直接选 3。想在 RAW 中也看到星级、颜色和关键字，直接选 4。
-3 和 4 都自带预览。核对数量后输入 Y 执行，按回车取消。同一菜单会复用星级，检测到 JPG 变化时重新读取。
-4 会先核对星级。纯评分照片已一致的目标会跳过，需要写入的文件先集中备份。只读文件或已有 ExifTool 临时文件会提示受阻。
-C 可只读核对已归类的照片，显示已一致、待写和受阻的数量。
-10 把指定星级目录里的 JPG、NEF、XMP 放进一个新目录，可以选 1-5、2-4 或 1,3,5。
-11 先选星级，回车为 1-5 星，0 星留在原位。可填 4,5 或 2-4，A 表示全部配对（含 0 星）。
-再选 1 把选中的 JPG、NEF 和 XMP 全部放一起，或选 2 按星级分目录。
-10 和 11 每次都可选 C 复制或 M 移动。回车默认复制。移动会移走原文件，预览后输入 Y 执行。
-首次备份的速度取决于原片总大小。6 只还原星级归类移动的位置。要复制四、五星成片可选 7。
-完整的星级规则、独立 BAT 编号及 PowerShell 参数见工具目录里的 README.md。
-'@
-                }
-                default { Write-Host '请输入 0～11、B、C 或 H。' }
+                '2' { & (Join-Path $PSScriptRoot 'sort-by-rating.ps1') @batch -Interactive }
+                '3' { Invoke-DeliveryMenu $batch }
+                'T' { Invoke-ToolsMenu $batch }
             }
         }
         catch { Write-Host "操作未完成：$($_.Exception.Message)" -ForegroundColor Red }
     }
 }
-finally { Reset-PhotoRatingSession $ratingSession }
+finally { Reset-PhotoRatingSession $batch.RatingSession }

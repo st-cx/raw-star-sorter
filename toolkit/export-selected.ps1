@@ -27,17 +27,17 @@ function Get-ExportPlan([hashtable]$Session) {
 }
 $interactiveReview = $Review -and -not $DryRun
 $reviewGuard = $null
-Write-Host '正在读取 JPG 星级，准备精选导出清单…'
+Write-Host '正在读取星级，准备精选导出清单…'
 try {
     if ($interactiveReview) {
-        $reviewDirectories = @('matched_jpg', $RawSourceDir, '0', '1', '2', '3', '4', '5')
+        $reviewDirectories = @('matched_jpg', $RawSourceDir, ('unmatched_' + $RawExt.TrimStart('.')), '0', '1', '2', '3', '4', '5')
         $reviewGuard = Start-PhotoReview (Get-Item -LiteralPath $Path).FullName $reviewDirectories
     }
     $plan = Get-ExportPlan $RatingSession
     $destinationPath = [IO.Path]::GetFullPath($Destination)
     $parent = [IO.Path]::GetDirectoryName($destinationPath)
     Assert-ExportDestination $parent $destinationPath
-    foreach ($reserved in @('0', '1', '2', '3', '4', '5', 'matched_jpg', $RawSourceDir, 'unmatched_nef', '.raw-star-sorter')) {
+    foreach ($reserved in @('0', '1', '2', '3', '4', '5', 'matched_jpg', $RawSourceDir, ('unmatched_' + $RawExt.TrimStart('.')), 'unmatched_nef', '.raw-star-sorter')) {
         $reservedPath = [IO.Path]::GetFullPath((Join-Path $plan.Root $reserved))
         if ($destinationPath -eq $reservedPath -or $destinationPath.StartsWith($reservedPath + '\', [StringComparison]::OrdinalIgnoreCase)) {
             throw '请将精选照片导出到独立的新文件夹。'
@@ -48,10 +48,10 @@ try {
     $photos = 0
     foreach ($item in $plan.Items) {
         if ($item.RatingSource -eq '未评分' -or $item.Rating -lt $MinRating) { continue }
-        if ($Format -ne 'Jpg' -and -not $item.Raw) { continue }
+        if (($Format -eq 'Jpg' -and -not $item.Jpg) -or ($Format -ne 'Jpg' -and -not $item.Raw)) { continue }
         $photos++
         $sources = [Collections.Generic.List[string]]::new()
-        if ($Format -ne 'Raw') { $sources.Add($item.Jpg) }
+        if ($Format -ne 'Raw' -and $item.Jpg) { $sources.Add($item.Jpg) }
         if ($Format -ne 'Jpg') {
             $sources.Add($item.Raw)
             if ($item.Sidecar) { $sources.Add($item.Sidecar) }
@@ -64,6 +64,7 @@ try {
         }
     }
     Write-Host "精选导出：$MinRating 星及以上；格式：$Format；照片：$photos；文件：$($copies.Count)"
+    if ($plan.RawOnly -and $Format -eq 'Jpg') { Write-Host '本批仅有 RAW，请选择 RAW+XMP 格式导出。' }
     Write-Host "导出至：$destinationPath"
     if ($DryRun -or $interactiveReview) {
         for ($i = 0; $i -lt $copies.Count; $i++) {
@@ -77,14 +78,14 @@ try {
     if ($interactiveReview -and $copies.Count) {
         $verifyRatings = {
             $latest = Get-ExportPlan
-            if ($latest.Items.Count -ne $plan.Items.Count) { throw '预览后 JPG 清单发生变化，请重新预览。' }
-            $previewByJpg = @{}
-            foreach ($item in $plan.Items) { $previewByJpg[$item.Jpg] = $item }
+            if ($latest.Items.Count -ne $plan.Items.Count) { throw '预览后照片清单发生变化，请重新预览。' }
+            $previewByName = @{}
+            foreach ($item in $plan.Items) { $previewByName[$item.BaseName] = $item }
             foreach ($item in $latest.Items) {
-                $old = $previewByJpg[$item.Jpg]
+                $old = $previewByName[$item.BaseName]
                 if (-not $old -or $item.Rating -ne $old.Rating -or $item.RatingSource -ne $old.RatingSource -or
-                    $item.Raw -ne $old.Raw -or $item.Sidecar -ne $old.Sidecar -or $item.Status -ne $old.Status) {
-                    throw "预览后照片星级或对应文件发生变化，请重新预览：$($item.Jpg)"
+                    $item.Jpg -ne $old.Jpg -or $item.Raw -ne $old.Raw -or $item.Sidecar -ne $old.Sidecar -or $item.Status -ne $old.Status) {
+                    throw "预览后照片星级或对应文件发生变化，请重新预览：$($item.BaseName)"
                 }
             }
         }

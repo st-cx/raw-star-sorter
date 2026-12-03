@@ -1,11 +1,12 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    读取 matched_jpg 中已保存的照片星级，将同名 RAW/XMP 自动移入 0-5 文件夹。
+    按 JPG 或未配对 RAW 已保存的星级，将 RAW 和已有 XMP 移入 0-5 文件夹。
 .DESCRIPTION
     JPG/JPEG 留在原处。优先读取 Adobe XMP Rating，兼容 EXIF Rating；
-    主菜单默认跳过未评分，直接运行默认将其归入 0 星。拒绝标记 (-1) 跳过。
+    未配对 RAW 优先读取同名 XMP，其次读取 RAW 内嵌评分。主菜单与未配对 RAW 默认跳过未评分。拒绝标记 (-1) 跳过。
     -Review 在同一次调用内先预览再确认。再次运行可按新星级重新归类 RAW/XMP。
+    -Interactive 在同一份预览中选择移动、同步配对标签或导出清单。
     全部读取和冲突检查通过后才移动文件，每张照片失败时撤回当前组。
     -Review 先展示计划并等待确认；若照片目录有变化，须重新预览。-DryRun 始终只预览。
 .EXAMPLE
@@ -26,6 +27,7 @@ param(
     [string]$ReportPath = '',
     [switch]$SyncTags,
     [switch]$Review,
+    [switch]$Interactive,
     [Parameter(DontShow = $true)][hashtable]$RatingSession,
     [switch]$PlanOnly,
     [switch]$DryRun,
@@ -35,6 +37,25 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'workflow-common.ps1')
 if (-not $PSBoundParameters.ContainsKey('Path')) { $Path = $PSScriptRoot }
 $timer = [Diagnostics.Stopwatch]::StartNew()
+if ($Interactive) { $Review = $true }
+
+function Read-SortAction([bool]$CanMove, [bool]$CanSync) {
+    if ($CanMove) { Write-Host 'Y  按预览移动 RAW 和已有 XMP' }
+    if ($CanSync) {
+        if ($CanMove) { Write-Host 'S  按预览移动，并同步配对 JPG 的星级和标签' }
+        else { Write-Host 'S  同步已归类配对的 JPG 星级和标签' }
+    }
+    Write-Host 'C  保存完整的归类清单 CSV     回车  返回主菜单'
+    while ($true) {
+        $reply = ([string](Read-Host '选择整理操作')).Trim()
+        if ($reply -in '', '0') { return 'Back' }
+        if ($CanMove -and $reply -in 'Y','Yes','是') { return 'Move' }
+        if ($CanSync -and $reply -eq 'S') { return 'Sync' }
+        if ($reply -eq 'C') { return 'Report' }
+        Write-Host '请输入上面列出的操作，或按回车返回。'
+    }
+}
+
 function Convert-Extension([string]$Value) {
     $value = $Value.Trim().TrimStart('.').ToLowerInvariant()
     if ($value -notmatch '^[a-z0-9]+$') { throw "无效扩展名：$Value" }
@@ -107,14 +128,13 @@ if ($rawExt -in $pickExtensions -or ($sidecarExt -and ($sidecarExt -eq $rawExt -
 $rootItem = Get-Item -LiteralPath $Path
 if (-not $rootItem.PSIsContainer -or $rootItem.PSProvider.Name -ne 'FileSystem') { throw "不是文件夹：$Path" }
 $root = $rootItem.FullName
-Write-Host '按 JPG/JPEG 星级自动归类 RAW' -ForegroundColor Cyan
+Write-Host '按星级自动归类 RAW' -ForegroundColor Cyan
 Write-Host "正在扫描照片目录：$root"
 $reviewGuard = $null
 try {
     $scanRoot = Get-ChildDirectory '.'
     $rawSource = Get-ChildDirectory $RawSourceDir
     $jpgSource = Get-ChildDirectory $JpgSourceDir
-    if (-not [IO.Directory]::Exists($jpgSource)) { throw "未找到 JPG 来源：$jpgSource。请先执行匹配分类。" }
     $starPaths = @{}
     $starDirectories = @{}
     foreach ($star in 0..5) {
@@ -123,14 +143,25 @@ try {
         $starPaths[$star] = $starPath
         $starDirectories[$starPath] = $true
     }
-    $scanDirectories = @($rawSource) + @($starPaths.Values) + @($jpgSource)
-    if ($sidecarExt) { $scanDirectories += $scanRoot }
+    $unmatchedSource = Get-ChildDirectory "unmatched_$rawExt"
+    $scanDirectories = @($rawSource) + @($starPaths.Values) + @($unmatchedSource, $scanRoot)
     if ($Review -and -not $DryRun -and -not $PlanOnly) {
-        $reviewGuard = Start-PhotoReview $scanRoot (@($scanRoot) + $scanDirectories) $ReportPath
+        $reviewGuard = Start-PhotoReview $scanRoot ($scanDirectories + @($jpgSource)) $ReportPath
     }
     $jpgByBase = @{}
+    if ([IO.Directory]::Exists($jpgSource)) {
+        foreach ($file in ([IO.DirectoryInfo]::new($jpgSource)).EnumerateFiles()) {
+            if (-not ($file.Attributes -band [IO.FileAttributes]::Hidden) -and $file.Extension.TrimStart('.') -in $pickExtensions) {
+                Add-IndexedFile $jpgByBase $file
+            }
+        }
+    }
+    $rawOnly = $jpgByBase.Count -eq 0
+    $explicitUnratedAction = $PSBoundParameters.ContainsKey('UnratedAction')
+    if ($rawOnly -and -not $explicitUnratedAction) { $UnratedAction = 'Skip' }
     $rawByBase = @{}
     $sidecarByBase = @{}
+    $looseJpg = @{}
     $existingTargets = @{}
     $scanned = @{}
     foreach ($directory in $scanDirectories) {
@@ -138,27 +169,49 @@ try {
         $scanned[$directory] = $true
         if (-not [IO.Directory]::Exists($directory)) { continue }
         $isStar = $starDirectories.ContainsKey($directory)
-        $indexesRaw = $isStar -or $directory -eq $rawSource
-        $indexesJpg = $directory -eq $jpgSource
         # Scan RAW and star folders first so a sidecar there takes priority over its copy at the root.
         foreach ($file in ([IO.DirectoryInfo]::new($directory)).EnumerateFileSystemInfos()) {
             if ($isStar) { $existingTargets[$file.FullName] = $true }
             if ($file.Attributes -band [IO.FileAttributes]::Directory) { continue }
             $extension = $file.Extension.TrimStart('.')
-            if ($indexesJpg -and -not ($file.Attributes -band [IO.FileAttributes]::Hidden) -and $extension -in $pickExtensions) {
-                Add-IndexedFile $jpgByBase $file
+            if ($directory -eq $scanRoot -and $extension -in $pickExtensions) {
+                $looseJpg[$file.BaseName] = $true
             }
-            if ($indexesRaw -and $extension -eq $rawExt) { Add-IndexedFile $rawByBase $file }
+            if ($extension -eq $rawExt) { Add-IndexedFile $rawByBase $file }
             elseif ($sidecarExt -and $extension -eq $sidecarExt -and
-                ($indexesRaw -or ($directory -eq $scanRoot -and -not $sidecarByBase.ContainsKey($file.BaseName)))) {
+                ($directory -ne $scanRoot -or -not $sidecarByBase.ContainsKey($file.BaseName))) {
                 Add-IndexedFile $sidecarByBase $file
             }
         }
     }
+    $unmatchedFiles = [Collections.Generic.List[IO.FileInfo]]::new()
+    $ratedSidecars = [Collections.Generic.List[IO.FileInfo]]::new()
+    $pendingPairs = [Collections.Generic.List[string]]::new()
+    foreach ($file in ($rawByBase.Values | Sort-Object Name)) {
+        $base = $file.BaseName
+        if ($jpgByBase.ContainsKey($base)) { continue }
+        if ($looseJpg.ContainsKey($base)) { $pendingPairs.Add($file.Name); continue }
+        $unmatchedFiles.Add($file)
+        if ($sidecarExt -eq 'xmp' -and $sidecarByBase.ContainsKey($base)) { $ratedSidecars.Add($sidecarByBase[$base]) }
+    }
+    if ($pendingPairs.Count) {
+        Write-Warning "有 $($pendingPairs.Count) 张 RAW 在批次根目录有同名 JPG，等待菜单 1 配对。例如 $($pendingPairs[0])。"
+    }
+    if ($unmatchedFiles.Count) {
+        Write-Host "未配对 RAW：$($unmatchedFiles.Count) 张。优先读取同名 XMP 的评分，其次读取 RAW 内嵌评分。"
+    }
     $jpgFiles = @($jpgByBase.Values | Sort-Object Name)
-    $ratings = if ($null -ne $RatingSession) {
-        Get-SessionPhotoRatings $RatingSession $jpgSource $pickExt $ExifToolPath $jpgFiles { Read-PhotoJpgRatings $jpgFiles $ExifToolPath $pickExt }
-    } else { Read-PhotoJpgRatings $jpgFiles $ExifToolPath $pickExt }
+    $ratingFiles = $jpgFiles + $unmatchedFiles.ToArray()
+    $readJpgRatings = { Read-PhotoJpgRatings $jpgFiles $ExifToolPath $pickExt }
+    $readRawRatings = { Read-PhotoRawRatings $unmatchedFiles $ratedSidecars $ExifToolPath }
+    $jpgRatings = if ($jpgFiles.Count -and $null -ne $RatingSession) {
+        Get-SessionPhotoRatings $RatingSession $jpgSource $pickExt $ExifToolPath $jpgFiles $readJpgRatings
+    } else { & $readJpgRatings }
+    $rawRatings = if ($rawOnly -and $unmatchedFiles.Count -and $null -ne $RatingSession) {
+        $cacheKey = "RAW|${rawExt}|${sidecarExt}|${rawSource}"
+        Get-SessionPhotoRatings $RatingSession $scanRoot $cacheKey $ExifToolPath $unmatchedFiles $readRawRatings $scanDirectories 'RAW/XMP'
+    } else { & $readRawRatings }
+    $ratings = $jpgRatings + $rawRatings
     $groups = [Collections.Generic.List[object]]::new()
     $items = [Collections.Generic.List[object]]::new()
     $missing = [Collections.Generic.List[string]]::new()
@@ -168,39 +221,53 @@ try {
     $starCounts = @(0, 0, 0, 0, 0, 0)
     $alreadySorted = 0
     $sidecarCount = 0
-    $eligibleSidecars = 0
+    $ratingOverrides = @{}
+    $syncSidecars = 0
+    $syncAlreadySorted = 0
     $unrated = 0
     $explicitZero = 0
-    foreach ($jpg in $jpgFiles) {
-        $rating = $ratings[$jpg.FullName].Rating
-        $source = $ratings[$jpg.FullName].Source
-        $raw = if ($rawByBase.ContainsKey($jpg.BaseName)) { $rawByBase[$jpg.BaseName].FullName } else { '' }
-        $sidecar = if ($sidecarByBase.ContainsKey($jpg.BaseName)) { $sidecarByBase[$jpg.BaseName].FullName } else { '' }
-        $item = [pscustomobject]@{ BaseName = $jpg.BaseName; Jpg = $jpg.FullName; Raw = $raw; Sidecar = $sidecar; Rating = $rating; RatingSource = $source; Status = 'Planned'; TargetDirectory = '' }
+    foreach ($ratingFile in $ratingFiles) {
+        $base = $ratingFile.BaseName
+        $rating = $ratings[$ratingFile.FullName].Rating
+        $source = $ratings[$ratingFile.FullName].Source
+        $jpg = [string]$jpgByBase[$base].FullName
+        $rawFile = $rawByBase[$base]
+        $sidecarFile = $sidecarByBase[$base]
+        $item = [pscustomobject]@{ BaseName = $base; Jpg = $jpg; Raw = [string]$rawFile.FullName; Sidecar = [string]$sidecarFile.FullName; Rating = $rating; RatingSource = $source; Status = 'Planned'; TargetDirectory = '' }
         $items.Add($item)
         if ($source -eq '未评分') { $unrated++ }
         elseif ($rating -eq 0) { $explicitZero++ }
-        if ($rating -eq -1) { $rejected.Add($jpg.FullName); $item.Status = 'Rejected'; continue }
-        if ($source -eq '未评分' -and $UnratedAction -eq 'Skip') { $item.Status = 'UnratedSkipped'; continue }
+        if ($rating -eq -1) { $rejected.Add($ratingFile.FullName); $item.Status = 'Rejected'; continue }
+        if ($source -eq '未评分' -and ($UnratedAction -eq 'Skip' -or (-not $jpg -and -not $explicitUnratedAction))) {
+            $item.Status = 'UnratedSkipped'
+            continue
+        }
         $starCounts[$rating]++
-        if (-not $rawByBase.ContainsKey($jpg.BaseName)) { $missing.Add($jpg.FullName); $item.Status = 'MissingRaw'; continue }
+        if (-not $rawFile) { $missing.Add($ratingFile.FullName); $item.Status = 'MissingRaw'; continue }
         $item.TargetDirectory = $starPaths[$rating]
         $group = [Collections.Generic.List[object]]::new()
-        Add-Move $group $rawByBase[$jpg.BaseName] $starPaths[$rating]
-        if ($sidecarExt -and $sidecarByBase.ContainsKey($jpg.BaseName)) {
-            $eligibleSidecars++
+        Add-Move $group $rawFile $starPaths[$rating]
+        if ($sidecarFile) {
             $before = $group.Count
-            Add-Move $group $sidecarByBase[$jpg.BaseName] $starPaths[$rating]
+            Add-Move $group $sidecarFile $starPaths[$rating]
             if ($group.Count -gt $before) { $sidecarCount++ }
         }
-        if ($group.Count) { $groups.Add([pscustomobject]@{ Jpg = $jpg; Rating = $rating; Moves = $group }) }
+        if ($group.Count) { $groups.Add([pscustomobject]@{ Jpg = $jpgByBase[$base]; Name = $ratingFile.Name; Rating = $rating; Moves = $group }) }
         else { $alreadySorted++; $item.Status = 'AlreadySorted' }
+        if (($SyncTags -or $Interactive) -and $jpg) {
+            $ratingOverrides[$base] = $rating
+            if ($sidecarFile) { $syncSidecars++ }
+            if (-not $group.Count) { $syncAlreadySorted++ }
+        }
     }
+    $canSync = $ratingOverrides.Count -gt 0 -and ($sidecarExt -in '', 'xmp')
+    $syncFromJpg = $SyncTags -and $canSync
     if ($conflicts.Count) { throw ("存在同名目标，未移动任何文件。请先处理：`n" + ($conflicts -join "`n")) }
-    Write-Host "JPG/JPEG：$($jpgFiles.Count)；待归类：$($groups.Count)；已在正确星级：$alreadySorted；待移动 XMP：$sidecarCount"
+    Write-Host "JPG/JPEG：$($jpgFiles.Count)；未配对 RAW：$($unmatchedFiles.Count)；待归类：$($groups.Count)；已在正确星级：$alreadySorted；待移动 XMP：$sidecarCount"
     Write-Host ((0..5 | ForEach-Object { "$_ 星：$($starCounts[$_])" }) -join '；')
-    Write-Host "未保存星级：$unrated（处理策略：$UnratedAction）；明确 0 星：$explicitZero；拒绝跳过：$($rejected.Count)；缺 RAW：$($missing.Count)"
-    if ($unrated -eq $jpgFiles.Count -and $unrated) { Write-Warning '所有 JPG 都没有星级标签。如果已在 Lightroom 打星，请先将元数据保存到文件，再重新预览。' }
+    $unratedLabel = if (-not $rawOnly -and -not $explicitUnratedAction -and $unmatchedFiles.Count) { 'JPG 归入 0 星，未配对 RAW 跳过' } else { $UnratedAction }
+    Write-Host "未保存星级：$unrated（处理策略：$unratedLabel）；明确 0 星：$explicitZero；拒绝跳过：$($rejected.Count)；缺 RAW：$($missing.Count)"
+    if ($unrated -eq $ratingFiles.Count -and $unrated) { Write-Warning '本批文件均未读到已保存的星级。如果已在软件中打星，请将元数据保存到文件后重新预览。' }
     $showAll = $VerbosePreference -ne 'SilentlyContinue' -and $VerbosePreference -ne 'Ignore'
     $missingLimit = if ($showAll) { $missing.Count } else { [Math]::Min($missing.Count, 20) }
     for ($index = 0; $index -lt $missingLimit; $index++) { Write-Warning "没有同名 RAW，跳过：$($missing[$index])" }
@@ -208,37 +275,58 @@ try {
     if ($showAll) { foreach ($file in $rejected) { Write-Verbose "拒绝标记 (-1)，保留当前位置：$file" } }
     if ($ReportPath) { Export-PlanCsv $items $ReportPath }
     if ($PlanOnly) {
-        [pscustomobject]@{ Root = $root; Items = @($items.ToArray()); Groups = @($groups.ToArray()); Unrated = $unrated; ExplicitZero = $explicitZero }
+        [pscustomobject]@{ Root = $root; Items = @($items.ToArray()); Groups = @($groups.ToArray()); Unrated = $unrated; ExplicitZero = $explicitZero; RawOnly = $rawOnly }
         return
     }
     if ($DryRun -or $Review) {
         Write-Host '归类预览：下面列出 RAW/XMP 从当前位置到目标星级文件夹的移动计划。' -ForegroundColor Magenta
-        if ($SyncTags) {
-            Write-Host "待核对星级和标签：$($groups.Count + $alreadySorted) 个 RAW、$eligibleSidecars 个已有 XMP。包含 $alreadySorted 组已在正确位置的照片。"
+        if ($Interactive -and $canSync) {
+            Write-Host "可从配对 JPG 同步标签的目标有 $($ratingOverrides.Count) 个 RAW、$syncSidecars 个已有 XMP。选 S 时核对，待写文件先集中备份。"
+        }
+        elseif ($syncFromJpg) {
+            Write-Host "待核对星级和标签：$($ratingOverrides.Count) 个 RAW、$syncSidecars 个已有 XMP。包含 $syncAlreadySorted 组已在正确位置的照片。"
             Write-Host '确认后显示已一致、待写和受阻数。待写文件先集中备份，撤销只还原文件位置。'
         }
         $previewLimit = if ($showAll) { $groups.Count } else { [Math]::Min($groups.Count, 20) }
         for ($index = 0; $index -lt $previewLimit; $index++) {
             $group = $groups[$index]
-            $description = "$($group.Jpg.Name) [$($group.Rating) 星]"
+            $description = "$($group.Name) [$($group.Rating) 星]"
             foreach ($operation in $group.Moves) { $description += "`n  $($operation.From) -> $($operation.To)" }
             if ($index -lt 20) { Write-Host $description } else { Write-Verbose $description }
         }
         if ($groups.Count -gt $previewLimit) { Write-Host "共 $($groups.Count) 组，此处列出前 $previewLimit 组；加 -Verbose 可查看全部。" }
         if ($DryRun) { Write-Host '仅预览，照片保持原位。' }
     }
-    if ($reviewGuard) {
-        $action = if ($SyncTags) { '按预览归类并写入星级和标签。' } else { '按预览移动 RAW 和已有 XMP。' }
+    if (($SyncTags -or $Interactive) -and $unmatchedFiles.Count) {
+        Write-Host '未配对 RAW 按 RAW/XMP 的已保存评分归类。标签同步适用于有配对 JPG 的照片。'
+    }
+    if ($Interactive -and $reviewGuard) {
+        if (-not $groups.Count) { Write-Host '本次没有需要按星级移动的文件。' }
+        $choice = Read-SortAction ($groups.Count -gt 0) $canSync
+        if ($choice -eq 'Back') { return }
+        if ($choice -eq 'Report') {
+            if (-not $ReportPath) {
+                $report = Join-Path $root ('星级归类清单-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.csv')
+                Export-PlanCsv $items $report
+            }
+            return
+        }
+        $syncFromJpg = $choice -eq 'Sync'
+    }
+    if ($reviewGuard -and ($groups.Count -or $syncFromJpg)) {
+        $action = if ($syncFromJpg) { '按预览归类并写入星级和标签。' } else { '按预览移动 RAW 和已有 XMP。' }
         $confirmed = Confirm-PhotoReview $reviewGuard $action {
-            $currentRatings = Read-PhotoJpgRatings $jpgFiles $ExifToolPath $pickExt
-            foreach ($jpg in $jpgFiles) {
-                $before = $ratings[$jpg.FullName]
-                $now = $currentRatings[$jpg.FullName]
+            $currentJpgRatings = & $readJpgRatings
+            $currentRawRatings = & $readRawRatings
+            $currentRatings = $currentJpgRatings + $currentRawRatings
+            foreach ($ratingFile in $ratingFiles) {
+                $before = $ratings[$ratingFile.FullName]
+                $now = $currentRatings[$ratingFile.FullName]
                 if ($now.Rating -ne $before.Rating -or $now.Source -ne $before.Source) {
-                    throw "JPG 星级已发生变化，请重新预览：$($jpg.FullName)"
+                    throw "星级已发生变化，请重新预览：$($ratingFile.FullName)"
                 }
             }
-        }
+        } -AlreadyConfirmed:($Interactive -and -not $syncFromJpg)
         $reviewGuard.Dispose()
         $reviewGuard = $null
         if (-not $confirmed) { $DryRun = $true }
@@ -251,7 +339,7 @@ try {
     $syncResult = $null
     if (-not $DryRun) {
         try {
-            if ($groups.Count -or $SyncTags) { $workflowLock = Open-WorkflowLock $root }
+            if ($groups.Count -or $syncFromJpg) { $workflowLock = Open-WorkflowLock $root }
             if ($groups.Count) {
                 # Check again under the writer lock, including directories occupying a file's destination.
                 foreach ($directory in $scanned.Keys) {
@@ -294,14 +382,8 @@ try {
                 Write-Progress -Activity '按照片星级自动归类' -Status "$completed / $($groups.Count)" -PercentComplete (100 * $completed / $groups.Count)
             }
             if ($history) { Write-HistoryEvent $history.Writer @{ Type = 'Finished'; Photos = $completed } }
-            if ($SyncTags) {
-                $ratingOverrides = @{}
-                foreach ($item in $items) {
-                    if ($item.Status -in @('Planned', 'AlreadySorted')) { $ratingOverrides[$item.BaseName] = $item.Rating }
-                }
-                if ($ratingOverrides.Count) {
-                    $syncResult = & (Join-Path $PSScriptRoot 'sync-tags-to-nef.ps1') -Path $root -RawExt $RawExt -PickExt $PickExt -JpgSourceDir $JpgSourceDir -ExifToolPath $ExifToolPath -RatingOverrides $ratingOverrides -KeepMissingTags -CentralBackup -WorkflowLockHeld -SkipSidecars:([string]::IsNullOrEmpty($sidecarExt)) -PassThru
-                }
+            if ($syncFromJpg) {
+                $syncResult = & (Join-Path $PSScriptRoot 'sync-tags-to-nef.ps1') -Path $root -RawExt $RawExt -PickExt $PickExt -JpgSourceDir $JpgSourceDir -ExifToolPath $ExifToolPath -RatingOverrides $ratingOverrides -KeepMissingTags -CentralBackup -WorkflowLockHeld -SkipSidecars:([string]::IsNullOrEmpty($sidecarExt)) -PassThru
             }
         }
         catch {
@@ -324,7 +406,7 @@ try {
     }
     if ($PassThru) {
         [pscustomobject]@{
-            PickFilesSeen = $jpgFiles.Count; Planned = $groups.Count; MovedPhotos = $completed
+            PickFilesSeen = $jpgFiles.Count; RatingFilesSeen = $ratingFiles.Count; RawOnly = $rawOnly; Planned = $groups.Count; MovedPhotos = $completed
             FilesMoved = $filesMoved; Sidecars = $sidecarCount; AlreadySorted = $alreadySorted
             RawMissing = $missing.Count; Rejected = $rejected.Count; DryRun = [bool]$DryRun
             Unrated = $unrated; ExplicitZero = $explicitZero; UnratedAction = $UnratedAction
