@@ -2,6 +2,12 @@
 
 English · [简体中文](README.zh-CN.md) · [Download](https://github.com/st-cx/raw-star-sorter/releases/latest)
 
+## Photo Culling Studio
+
+Launch `选片工作台.exe` to review a folder, rate images, run offline quality and subject analysis, or export by rating, subject or species. The classic workflow remains available in the Tools menu. [Studio guide (Chinese)](studio/使用说明.md) · [Build from source](studio/BUILD.md)
+
+## Classic pairing and rating tools
+
 Rate your JPEGs or RAW files in Bridge, Lightroom, or Camera Raw and save their metadata. This Windows toolkit organizes RAW files and existing XMP sidecars into folders named `0` through `5`. The menu defaults to Nikon NEF. Script options also support other RAW extensions.
 
 ## Start with your photo batch

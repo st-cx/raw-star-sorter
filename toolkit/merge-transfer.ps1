@@ -71,7 +71,8 @@ function Save-MergeJournal($Journal, [string]$Path) {
 function Read-MergeJournal([string]$Path) {
     $null = Assert-LocalPath $root $Path
     $journal = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Path))
-    if ($journal.Version -ne 1 -or $journal.Root -ne $root -or $journal.Id -notmatch '^[a-f0-9]{32}$' -or -not $journal.Items.Count) {
+    $version = if ($StudioTransfer) { 2 } else { 1 }
+    if ($journal.Version -ne $version -or $journal.Root -ne $root -or $journal.Id -notmatch '^[a-f0-9]{32}$' -or -not $journal.Items.Count) {
         throw "移动记录与批次不符，请检查：$Path"
     }
     return $journal
@@ -97,10 +98,14 @@ function Get-MergeTransaction($Journal) {
     foreach ($item in $Journal.Items) {
         $source = Assert-LocalPath $root $item.From
         $sub = [IO.Path]::GetDirectoryName($item.Relative)
-        if (-not $parents.ContainsKey([IO.Path]::GetDirectoryName($source)) -or
-            [IO.Path]::GetFileName($source) -cne [IO.Path]::GetFileName($item.Relative) -or
+        $invalid = if ($StudioTransfer) {
+            -not (Test-StudioItem $source $item.Relative $Journal.Extensions)
+        } else {
+            -not $parents.ContainsKey([IO.Path]::GetDirectoryName($source)) -or
             [IO.Path]::GetExtension($source) -notin '.jpg','.jpeg','.nef','.xmp' -or
-            ($sub -and $sub -notin '0','1','2','3','4','5','未评分','拒绝') -or
+            ($sub -and $sub -notin '0','1','2','3','4','5','未评分','拒绝')
+        }
+        if ($invalid -or [IO.Path]::GetFileName($source) -cne [IO.Path]::GetFileName($item.Relative) -or
             $fromNames.ContainsKey($source) -or $toNames.ContainsKey($item.Relative)) { throw "移动记录包含无效或重复的路径：$source" }
         $fromNames[$source] = $true
         $toNames[$item.Relative] = $true

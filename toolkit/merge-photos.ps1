@@ -12,6 +12,7 @@ param(
     [Parameter(DontShow = $true)][hashtable]$RatingSession
 )
 $ErrorActionPreference = 'Stop'
+$StudioTransfer = $false
 . (Join-Path $PSScriptRoot 'workflow-common.ps1')
 . (Join-Path $PSScriptRoot 'merge-transfer.ps1')
 $batch = Get-Item -LiteralPath $Path -Force

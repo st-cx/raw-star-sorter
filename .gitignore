@@ -31,6 +31,8 @@ unmatched_*/
 *.zip
 *.exe
 *.dll
+*.onnx
+studio/models/
 *_original
 *.tmp
 .raw-star-sorter/

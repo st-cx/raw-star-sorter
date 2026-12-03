@@ -1,0 +1,26 @@
+主体检测
+OpenCV Zoo / Megvii YOLOX，Apache License 2.0。
+模型版本 78c368f74ce73ee28fc7a1be418a598c71b58b52
+https://huggingface.co/opencv/object_detection_yolox
+https://www.apache.org/licenses/LICENSE-2.0
+
+鸟种分类
+BirdTrace FastViT-MA36 by BirdTrace (warden123)，CC BY-NC 4.0。
+供个人等非商业使用。工作台使用发布者的原版 ONNX 权重，裁切和结果阈值由工作台设置。
+https://birdtrace.org/
+https://huggingface.co/warden123/BirdTrace-FastViT-MA36-10K
+https://creativecommons.org/licenses/by-nc/4.0/
+模型版本 134a1f8702fe439e99cf936e496777ec8464b352
+
+中文鸟名
+Cornell Lab of Ornithology，eBird taxonomy。按 speciesCode 连接中英文分类名，再与模型英语标签匹配。
+https://www.birds.cornell.edu/clementschecklist/
+
+RAW 与分析运行环境
+ExifTool by Phil Harvey，沿用原工具安装的完整便携副本和许可。
+https://exiftool.org/
+rawpy / LibRaw  https://github.com/letmaik/rawpy  https://www.libraw.org/
+Pillow  https://python-pillow.org/
+NumPy  https://numpy.org/
+ONNX Runtime / DirectML  https://onnxruntime.ai/
+Python / Tcl/Tk  https://www.python.org/

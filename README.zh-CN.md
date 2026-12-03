@@ -2,6 +2,12 @@
 
 简体中文 · [English](README.md) · [下载最新版](https://github.com/st-cx/raw-star-sorter/releases/latest)
 
+## 选片工作台
+
+双击已安装目录中的 `选片工作台.exe`。打开照片目录后可以直接看图、打星或点「自动初筛」。在「流程」里切换鸟类摄影、通用摄影、快速质检，或单独调整分析项。复核后用「导出与归类」按星级、主体和种类交付。照片和推理都留在本机。[工作台使用说明](studio/使用说明.md) · [从源码构建](studio/BUILD.md)
+
+## 经典配对与星级工具
+
 在 Adobe Bridge、Lightroom 或 Camera Raw 里给照片打星，再用本工具把 NEF 和已有的 XMP 移到 `0` 至 `5` 星级文件夹。操作在 Windows 本机完成。主菜单面向尼康 NEF，其他 RAW 扩展名可通过脚本参数指定。
 
 ## 从哪里开始
