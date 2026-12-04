@@ -47,6 +47,7 @@ class Settings:
     editor: str = ""
     classifier: str = ""
     last_folder: str = ""
+    last_preview: str = ""
 
     def preset(self, name):
         self.profile = name
@@ -56,7 +57,7 @@ class Settings:
     def analysis_key(self):
         data = asdict(self)
         data["blur_limit"] = float(self.blur_limit)
-        for key in ("profile", "editor", "last_folder", "recursive", "extra_raw"):
+        for key in ("profile", "editor", "last_folder", "last_preview", "recursive", "extra_raw"):
             data.pop(key)
         for name in ("subject.onnx", "birds.onnx", "birds.json", "birds-zh.json"):
             path = MODELS / name

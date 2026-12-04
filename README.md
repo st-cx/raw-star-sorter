@@ -4,7 +4,7 @@ English · [简体中文](README.zh-CN.md) · [Download](https://github.com/st-c
 
 ## Photo Culling Studio
 
-Launch `选片工作台.exe` to review a folder, rate images, run offline quality and subject analysis, or export by rating, subject or species. The classic workflow remains available in the Tools menu. [Studio guide (Chinese)](studio/使用说明.md) · [Build from source](studio/BUILD.md)
+Launch `选片工作台.exe` and open a shoot. Press G for the contact sheet, then double-click a frame to review it. P and X keep or reject a shot and advance, 0–5 set stars, and Ctrl+Z undoes a mark. Offline screening can flag focus, blur and subject candidates. Review the file list before exporting or moving photos. The Tools menu also opens the classic workflow. [Studio guide (Chinese)](studio/使用说明.md) · [Build from source](studio/BUILD.md)
 
 ## Classic pairing and rating tools
 

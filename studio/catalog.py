@@ -240,6 +240,19 @@ class Catalog:
           id TEXT PRIMARY KEY, sig TEXT, meta TEXT, recipe TEXT, result TEXT,
           stars INTEGER, pick TEXT DEFAULT '', species TEXT DEFAULT '')""")
 
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS review_position (slot INTEGER PRIMARY KEY, photo_id TEXT)"
+        )
+
+    def last_viewed(self):
+        with self.lock:
+            row = self.db.execute("SELECT photo_id FROM review_position WHERE slot=1").fetchone()
+        return row[0] if row else None
+
+    def remember(self, key):
+        with self.lock, self.db:
+            self.db.execute("INSERT OR REPLACE INTO review_position(slot,photo_id) VALUES(1,?)", (key,))
+
     def load(self, photos):
         with self.lock, self.db:
             stored = {

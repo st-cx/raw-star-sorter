@@ -1,10 +1,11 @@
 import tkinter as tk
 from tkinter import ttk
 from PIL import Image, ImageTk
+import ui_theme as ui
 
 
 class Viewer(ttk.Frame):
-    def __init__(self, parent, on_full):
+    def __init__(self, parent, on_full, compare):
         super().__init__(parent)
         self.on_full = on_full
         self.image_data = self.tk_image = None
@@ -14,30 +15,37 @@ class Viewer(ttk.Frame):
         self.center = (0.5, 0.5)
         self.drag = None
         self.draw_job = None
-        self.canvas = tk.Canvas(self, bg="#111416", highlightthickness=0)
+        self.canvas = tk.Canvas(self, bg=ui.CANVAS, highlightthickness=0, width=1, height=1)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", self.schedule)
         self.canvas.bind("<Double-Button-1>", self.toggle)
         self.canvas.bind("<ButtonPress-1>", lambda e: setattr(self, "drag", (e.x, e.y)))
         self.canvas.bind("<B1-Motion>", self.pan)
         self.canvas.bind("<MouseWheel>", self.wheel)
-        controls = ttk.Frame(self, padding=(8, 4))
-        controls.pack(fill="x")
-        self.zoom_btn = ttk.Button(controls, text="原大检查", command=self.toggle)
+        controls = tk.Frame(self, bg=ui.BG, padx=4, pady=3)
+        controls.pack(side="bottom", fill="x", before=self.canvas)
+        self.zoom_btn = ttk.Button(controls, text="原大  1:1", style="Ghost.TButton", command=self.toggle)
         self.zoom_btn.pack(side="left")
         self.overlay = tk.BooleanVar(value=True)
-        ttk.Checkbutton(controls, text="主体与对焦框", variable=self.overlay, command=self.schedule).pack(
-            side="left", padx=6
+        ttk.Checkbutton(controls, text="对焦与主体框", variable=self.overlay, command=self.schedule).pack(
+            side="left", padx=8
         )
-        self.caption = ttk.Label(controls, text="")
-        self.caption.pack(side="right")
+        ttk.Button(controls, text="对比邻片", style="Ghost.TButton", command=compare).pack(side="left")
+        self.caption = ui.label(controls, color=ui.DIM, size=12)
+        self.caption.pack(side="right", padx=5)
+
+    def destroy(self):
+        if self.draw_job is not None:
+            self.after_cancel(self.draw_job)
+            self.draw_job = None
+        super().destroy()
 
     def waiting(self, photo=None):
         self.photo, self.image_data, self.tk_image = photo, None, None
         self.native = False
         self.center = (0.5, 0.5)
         self.source = ""
-        self.zoom_btn.configure(text="原大检查")
+        self.zoom_btn.configure(text="原大  1:1")
         self.canvas.delete("all")
         self.caption.configure(text="")
         self.notice("正在载入预览…" if photo else "打开一批照片开始选片")
@@ -49,7 +57,7 @@ class Viewer(ttk.Frame):
             max(35, self.canvas.winfo_height() / 2),
             text=text,
             fill="#c2cbca",
-            font=("Microsoft YaHei UI", 12),
+            font=ui.BODY,
             width=max(200, self.canvas.winfo_width() - 50),
         )
 
@@ -72,7 +80,7 @@ class Viewer(ttk.Frame):
             self.on_full()
         else:
             self.native = False
-        self.zoom_btn.configure(text="适合窗口" if self.native else "原大检查")
+        self.zoom_btn.configure(text="适合窗口" if self.native else "原大  1:1")
         self.schedule()
 
     def wheel(self, event):

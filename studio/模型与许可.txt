@@ -24,3 +24,7 @@ Pillow  https://python-pillow.org/
 NumPy  https://numpy.org/
 ONNX Runtime / DirectML  https://onnxruntime.ai/
 Python / Tcl/Tk  https://www.python.org/
+
+工作台界面
+窗口、控件与缩略图视图使用已随程序提供的 Tcl/Tk 8.6 和 Pillow。图标在运行时从 Windows 自带的 Segoe MDL2 Assets 字体读取；字体由操作系统提供。工作台光圈标记为本项目绘制。
+https://learn.microsoft.com/en-us/windows/apps/design/iconography/segoe-ui-symbol-font

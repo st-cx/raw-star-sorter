@@ -1,34 +1,41 @@
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 import queue
+import sqlite3
 import subprocess
 import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from catalog import Catalog, scan
+from catalog import Catalog, Photo, scan
 from delivery import execute, transfer_engine
 from dialogs import settings_dialog, delivery_dialog
 from imaging import load_photo
 from settings import HOME, LEGACY, Settings
-from viewer import Viewer
-from culling_workflow import FILTERS, matches, metadata, run_analysis, write_report
+import ui_theme as ui
+from workspace_ui import Workspace, QUALITY
+from culling_workflow import matches, metadata, run_analysis, write_report
 
 
 class Studio(tk.Tk):
     def __init__(self, initial=None):
         super().__init__()
         self.title("选片工作台")
-        self.geometry("1250x765")
-        self.minsize(940, 610)
+        self.geometry("1320x800")
+        self.minsize(790, 540)
         self.settings = Settings.load()
         self.album = self.catalog = self.current = None
         self.photos = []
         self.by_id = {}
-        self.display_rows = {}
+        self.positions = {}
+        self.history = deque(maxlen=100)
+        self.resume_key = None
+        self.last_selected_key = None
+        self.job_type = None
+        self.search_job = None
         self.visible = []
         self.events = queue.Queue()
         self.preview_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="preview")
@@ -37,183 +44,113 @@ class Studio(tk.Tk):
         self.preview_number = 0
         self.busy = self.closing = False
         self.loading = False
-        self.after_metadata = None
+        self.pending = OrderedDict()
+        self.hold_queue = False
         self.cancel = threading.Event()
         self.last_refresh = 0
-        self._style()
-        self._layout()
+        ui.install(self)
+        self.filter = tk.StringVar(value="全部照片")
+        self.search = tk.StringVar()
+        self.ui = Workspace(self)
+        self.viewer, self.status = self.ui.viewer, self.ui.status
+        self.ui.show_mode("review")
+        self.bind_keys()
+        self.search.trace_add("write", self.search_changed)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.pump_job = self.after(60, self.pump)
+        self.initial_job = None
         if initial:
-            self.after(100, lambda: self.open(initial))
+            self.initial_job = self.after(100, lambda: self.open(initial))
+        elif self.ui.recent:
+            self.load_cover()
 
-    def _style(self):
-        style = ttk.Style(self)
-        style.theme_use("clam")
-        bg = "#22292c"
-        panel = "#2a3235"
-        fg = "#edf2ef"
-        muted = "#b8c5c3"
-        accent = "#9bdfbb"
-        self.configure(bg=bg)
-        self.option_add("*Font", ("Microsoft YaHei UI", 10))
-        self.option_add("*TCombobox*Listbox.background", panel)
-        self.option_add("*TCombobox*Listbox.foreground", fg)
-        style.configure(
-            ".",
-            font=("Microsoft YaHei UI", 10),
-            background=bg,
-            foreground=fg,
-            fieldbackground=panel,
-            troughcolor="#161c1e",
-            bordercolor="#3a4649",
-        )
-        style.configure("TButton", background="#344043", padding=(9, 5), borderwidth=0, focuscolor=accent)
-        style.map(
-            "TButton",
-            background=[("active", "#46565a"), ("disabled", panel)],
-            foreground=[("disabled", "#83908e")],
-        )
-        style.configure("Accent.TButton", background=accent, foreground="#10291c")
-        style.map(
-            "Accent.TButton",
-            background=[("active", "#bceccd"), ("disabled", "#53665d")],
-            foreground=[("disabled", "#bec7c0")],
-        )
-        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 17, "bold"))
-        style.configure("Head.TLabel", font=("Microsoft YaHei UI", 11, "bold"))
-        style.configure("Muted.TLabel", foreground=muted)
-        style.configure(
-            "Treeview",
-            background="#202628",
-            fieldbackground="#202628",
-            rowheight=29,
-            foreground=fg,
-            borderwidth=0,
-        )
-        style.map("Treeview", background=[("selected", "#37614e")], foreground=[("selected", "#ffffff")])
-        style.configure("Treeview.Heading", background=panel, padding=(4, 5))
-        style.map("TCombobox", fieldbackground=[("readonly", panel)], foreground=[("readonly", fg)])
-        style.configure("Horizontal.TProgressbar", background=accent, troughcolor="#192122", borderwidth=0)
-
-    def _layout(self):
-        menu = tk.Menu(self)
-        tools = tk.Menu(menu, tearoff=False)
-        for label, fn in (
-            ("调整初筛流程…", self.configure_flow),
-            ("导出当前清单 CSV…", self.report),
-            ("按样片文件夹选片…", lambda: self.import_picks(True)),
-            ("按 TXT／CSV 清单选片…", lambda: self.import_picks(False)),
-            ("用外部编辑器打开原片", self.edit),
-            ("手动指定种类…", self.set_kind),
-            ("撤销上次星级移动", lambda: self.recover("Undo")),
-            ("继续中断的交付移动", lambda: self.recover("Resume")),
-            ("撤回未发布的交付移动", lambda: self.recover("Restore")),
-            ("经典配对、同步与备份…", self.classic),
-            ("使用说明", self.help),
-        ):
-            tools.add_command(label=label, command=fn)
-        menu.add_cascade(label="工具", menu=tools)
-        self.config(menu=menu)
-        header = ttk.Frame(self, padding=(14, 8))
-        header.pack(fill="x")
-        ttk.Label(header, text="选片工作台", style="Title.TLabel").pack(side="left", padx=(0, 16))
-        self.batch_name = ttk.Label(header, text="尚未选择照片目录", style="Muted.TLabel")
-        self.batch_name.pack(side="left", fill="x", expand=True)
-        ttk.Button(header, text="打开照片目录", command=self.choose).pack(side="left", padx=4)
-        self.run_button = ttk.Button(header, text="自动初筛", style="Accent.TButton", command=self.analyze)
-        self.run_button.pack(side="left", padx=4)
-        ttk.Button(header, text="导出与归类", command=self.export).pack(side="left", padx=4)
-        row = ttk.Frame(self, padding=(14, 2, 14, 7))
-        row.pack(fill="x")
-        self.flow_label = ttk.Button(
-            row, text="流程 · " + self.settings.profile, command=self.configure_flow
-        )
-        self.flow_label.pack(side="left", padx=(0, 10))
-        ttk.Label(row, text="筛选").pack(side="left")
-        self.filter = tk.StringVar(value=FILTERS[0])
-        select = ttk.Combobox(row, values=FILTERS, state="readonly", textvariable=self.filter, width=12)
-        select.pack(side="left", padx=5)
-        select.bind("<<ComboboxSelected>>", lambda e: self.refresh())
-        for label in ("废片候选", "疑似未合焦", "疑似糊片", "主体居中"):
-            ttk.Button(row, text=label, command=lambda value=label: self.quick_filter(value)).pack(
-                side="left", padx=2
-            )
-        self.search = tk.StringVar()
-        ttk.Entry(row, textvariable=self.search, width=15).pack(side="right")
-        ttk.Label(row, text="搜索文件／种类", style="Muted.TLabel").pack(side="right", padx=5)
-        self.search.trace_add("write", lambda *_: self.refresh())
-        columns = ttk.Panedwindow(self, orient="horizontal")
-        columns.pack(fill="both", expand=True, padx=10, pady=3)
-        left = ttk.Frame(columns, width=238)
-        columns.add(left, weight=1)
-        self.counter = ttk.Label(left, text="照片  0", style="Head.TLabel", padding=(4, 5))
-        self.counter.pack(anchor="w")
-        self.tree = ttk.Treeview(
-            left, columns=("name", "stars", "pick"), show="headings", selectmode="browse", height=10
-        )
-        for ident, text, width, stretch in (
-            ("name", "文件", 136, True),
-            ("stars", "星", 32, False),
-            ("pick", "标记", 48, False),
-        ):
-            self.tree.heading(ident, text=text)
-            self.tree.column(ident, width=width, minwidth=24, stretch=stretch)
-        bar = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
-        bar.pack(side="right", fill="y")
-        self.tree.configure(yscrollcommand=bar.set)
-        self.tree.pack(fill="both", expand=True)
-        self.tree.bind("<<TreeviewSelect>>", self.selected)
-        self.viewer = Viewer(columns, lambda: self.preview(True))
-        columns.add(self.viewer, weight=5)
-        right = ttk.Frame(columns, width=225, padding=(10, 4))
-        columns.add(right, weight=1)
-        self.filename = ttk.Label(right, text="复核照片", style="Head.TLabel", wraplength=205)
-        self.filename.pack(anchor="w", pady=(4, 3))
-        self.info = ttk.Label(right, text="", style="Muted.TLabel", wraplength=215)
-        self.info.pack(anchor="w", pady=(0, 9))
-        self.stars_label = ttk.Label(right, text="星级")
-        self.stars_label.pack(anchor="w")
-        rating = ttk.Frame(right)
-        rating.pack(fill="x", pady=(4, 8))
-        for n in range(6):
-            ttk.Button(rating, text=str(n), width=2, command=lambda s=n: self.mark("stars", s)).pack(
-                side="left", expand=True, fill="x", padx=1
-            )
-        verdict = ttk.Frame(right)
-        verdict.pack(fill="x")
-        for name in ("保留", "淘汰"):
-            ttk.Button(verdict, text=name, command=lambda v=name: self.mark("pick", v)).pack(
-                side="left", fill="x", expand=True, padx=1
-            )
-        ttk.Button(right, text="清除人工标记", command=self.clear_mark).pack(anchor="w", pady=5)
-        ttk.Separator(right).pack(fill="x", pady=8)
-        self.details = ttk.Label(right, text="", wraplength=220, justify="left")
-        self.details.pack(anchor="nw", fill="x")
-        bottom = ttk.Frame(right)
-        bottom.pack(side="bottom", fill="x")
-        ttk.Button(bottom, text="指定种类", command=self.set_kind).pack(side="left", padx=1)
-        ttk.Button(bottom, text="对比邻片", command=self.compare).pack(side="left", padx=1)
-        status = ttk.Frame(self, padding=(12, 5))
-        status.pack(fill="x")
-        self.status = ttk.Label(status, text="可将整批照片目录拖到启动入口。", style="Muted.TLabel")
-        self.status.pack(side="left", fill="x", expand=True)
-        self.progress = ttk.Progressbar(status, length=120, maximum=100)
-        self.progress.pack(side="left", padx=7)
-        self.stopbtn = ttk.Button(status, text="暂停", command=self.pause, state="disabled")
-        self.stopbtn.pack(side="left")
-        for key, fn in [
+    def bind_keys(self):
+        for key, fn in (
             ("Left", lambda: self.step(-1)),
             ("Right", lambda: self.step(1)),
             ("p", lambda: self.mark("pick", "保留", True)),
             ("x", lambda: self.mark("pick", "淘汰", True)),
             ("u", self.clear_mark),
             ("f", self.viewer.toggle),
-        ]:
-            self.bind("<" + key + ">", lambda e, fn=fn: self.shortcut(e, fn))
+            ("g", lambda: self.set_mode("grid")),
+            ("e", lambda: self.set_mode("review")),
+            ("Control-z", self.undo_mark),
+            ("Up", lambda: self.grid_step(-1)),
+            ("Down", lambda: self.grid_step(1)),
+        ):
+            self.bind("<" + key + ">", lambda ev, fn=fn: self.shortcut(ev, fn))
+            if len(key) == 1 and key.isalpha():
+                self.bind("<" + key.upper() + ">", lambda ev, fn=fn: self.shortcut(ev, fn))
         for n in range(6):
-            self.bind(str(n), lambda e, n=n: self.shortcut(e, lambda: self.mark("stars", n)))
-        self.bind("<Control-o>", lambda e: self.choose())
+            self.bind(str(n), lambda ev, n=n: self.shortcut(ev, lambda: self.mark("stars", n)))
+        self.bind("<Control-o>", lambda e: self.shortcut(e, self.choose))
+        self.bind("<Control-f>", lambda e: self.shortcut(e, self.ui.searchbox.focus_set))
+        self.ui.thumb.canvas.bind("<Return>", lambda e: self.set_mode("review"))
+        self.bind(
+            "<Escape>",
+            lambda e: self.ui.toggle_info() if self.ui.inspect and not self.grab_current() else None,
+        )
+
+    def load_cover(self):
+        recent = self.ui.recent
+        stored = self.settings.last_preview
+
+        def work():
+            try:
+                p = Path(stored) if stored else None
+                if not p or not p.is_file() or not p.is_relative_to(recent):
+                    for d in (recent / "matched_jpg", recent):
+                        if d.is_dir():
+                            p = next(
+                                (f for f in d.iterdir() if f.suffix.lower() in {".jpg", ".jpeg"}), None
+                            )
+                            if p:
+                                break
+                if p and p.is_file():
+                    photo = (
+                        Photo(None, p, None)
+                        if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
+                        else Photo(p, None, None)
+                    )
+                    image, _ = load_photo(photo, max_edge=720)
+                    self.emit("cover", image)
+            except (OSError, ValueError, RuntimeError):
+                pass
+
+        self.preview_pool.submit(work)
+
+    def remember(self):
+        photo = self.current or self.by_id.get(self.last_selected_key)
+        if self.catalog and photo:
+            self.catalog.remember(photo.key)
+            self.settings.last_preview = str(photo.image or photo.raw)
+            self.settings.save()
+
+    def search_changed(self, *_):
+        if self.search_job:
+            self.after_cancel(self.search_job)
+        self.search_job = self.after(100, self.apply_search)
+
+    def apply_search(self):
+        self.search_job = None
+        self.refresh()
+
+    def reset_view(self):
+        self.search.set("")
+        self.quick_filter("全部照片")
+
+    def set_mode(self, mode):
+        if not self.album or self.ui.mode == mode:
+            return
+        self.ui.show_mode(mode)
+        if mode == "review" and self.current and self.viewer.image_data is None:
+            self.preview()
+        self.ui.thumb.canvas.focus_set()
+        self.refresh()
+
+    def grid_step(self, direction):
+        if self.ui.mode == "grid":
+            self.step(direction * self.ui.thumb.columns)
 
     def shortcut(self, event, fn):
         if self.grab_current() is None and event.widget.winfo_class() not in (
@@ -236,27 +173,35 @@ class Studio(tk.Tk):
         return True
 
     def choose(self):
-        if not self.idle_ok():
+        if self.busy and self.job_type not in ("analysis", "scan") and not self.idle_ok():
             return
         old = Path(self.settings.last_folder) if self.settings.last_folder else None
         folder = filedialog.askdirectory(
-            title="选择整批照片所在目录", initialdir=str(old) if old and old.is_dir() else None
+            parent=self, title="选择整批照片所在目录", initialdir=str(old) if old and old.is_dir() else None
         )
         if folder:
             self.open(folder)
 
-    def worker(self, fn, done, cancellable=True):
+    def dispatch_pending(self):
+        if self.pending and not self.busy and not self.hold_queue and not self.closing:
+            _, action = self.pending.popitem(last=False)
+            action()
+
+    def worker(self, fn, done, cancellable=True, kind=None, on_error=None):
+        if self.busy:
+            raise RuntimeError("当前任务尚未结束。")
         self.busy = True
         self.cancel = threading.Event()
-        self.stopbtn.configure(state="normal" if cancellable else "disabled")
-        self.run_button.configure(state="disabled")
-        self.progress.configure(value=0)
+        self.job_type = kind
+        self.ui.job_view(True, cancellable)
+        self.ui.progress.configure(value=0)
+        self.sync_actions()
 
         def run():
             try:
-                self.events.put(("done", (done, fn(), None)))
+                self.events.put(("done", (done, fn(), None, on_error)))
             except Exception as exc:
-                self.events.put(("done", (done, None, exc)))
+                self.events.put(("done", (done, None, exc, on_error)))
 
         threading.Thread(target=run, name="photo-job", daemon=False).start()
 
@@ -264,32 +209,53 @@ class Studio(tk.Tk):
         self.events.put((kind, value))
 
     def open(self, folder):
-        if not self.idle_ok():
-            return
         root = Path(folder).absolute()
+        if self.busy:
+            if self.job_type in ("analysis", "scan"):
+                self.pending.clear()
+                self.pending["open"] = lambda: self.open(root)
+                self.cancel.set()
+                self.sync_actions()
+                self.tell("正在结束当前任务，随后切换到 " + root.name)
+            else:
+                self.idle_ok()
+            return
         if not root.is_dir():
             messagebox.showerror("打开照片", f"目录不存在：{root}", parent=self)
             return
+        try:
+            catalog = Catalog(root)
+        except (OSError, RuntimeError, sqlite3.Error) as error:
+            messagebox.showerror("打开照片", str(error), parent=self)
+            return
+        self.remember()
+        if self.album and self.album != root:
+            self.settings.last_preview = ""
         self.album = root
         self.settings.last_folder = str(root)
         self.settings.save()
-        self.batch_name.configure(text=root.name or str(root))
+        self.ui.show_album(root)
         options = replace(self.settings)
         if self.catalog:
             self.catalog.close()
-        self.catalog = Catalog(root)
+        self.catalog = catalog
+        self.resume_key = catalog.last_viewed()
+        self.last_selected_key = None
+        self.history.clear()
+        self.filter.set("全部照片")
+        self.search.set("")
+        self.ui.show_mode("review")
         self.photos = []
         self.by_id = {}
         self.visible = []
         self.current = None
         self.cache.clear()
         self.preview_number += 1
-        self.tree.delete(*self.tree.get_children())
+        self.loading = True
         self.viewer.waiting()
         self.refresh()
         self.tell("正在列出照片…")
-        self.loading = True
-        self.after_metadata = None
+        self.pending.clear()
 
         def job():
             photos, issues = scan(root, options, self.cancel)
@@ -300,16 +266,10 @@ class Studio(tk.Tk):
                 f"  ·  {len(issues)} 项扫描提示，首项 {issues[0]}" if issues else ""
             )
 
-        def loaded(text):
-            self.tell(text)
-            pending, self.after_metadata = self.after_metadata, None
-            if pending:
-                pending()
-
-        self.worker(job, loaded)
+        self.worker(job, self.tell, kind="scan")
 
     def pause(self):
-        self.after_metadata = None
+        self.pending.clear()
         self.cancel.set()
         self.tell("正在完成当前照片，已有结果会保存。")
 
@@ -322,15 +282,17 @@ class Studio(tk.Tk):
                 except queue.Empty:
                     break
                 if kind == "done":
-                    fn, data, err = value
+                    fn, data, err, on_error = value
                     self.busy = False
                     self.loading = False
-                    self.stopbtn.configure(state="disabled")
-                    self.run_button.configure(state="normal")
+                    self.job_type = None
+                    self.ui.job_view(False, False)
                     self.refresh()
                     if err:
                         self.tell(str(err))
-                        if not self.closing and not isinstance(err, InterruptedError):
+                        if on_error and not self.closing:
+                            on_error(err)
+                        elif not self.closing and not isinstance(err, InterruptedError):
                             messagebox.showerror("操作提示", str(err), parent=self)
                     elif not self.closing:
                         fn(data)
@@ -341,14 +303,22 @@ class Studio(tk.Tk):
                     self.photos = value
                     self.by_id = {p.key: p for p in value}
                     self.refresh()
-                    if value:
-                        self.run_button.configure(state="normal")
+                    focus = self.focus_get()
+                    if value and (focus is None or not focus.winfo_ismapped()):
+                        self.ui.thumb.canvas.focus_set()
+                    self.sync_actions()
                 elif kind == "progress":
                     label, i, total = value
                     self.tell(label)
-                    self.progress.configure(value=100 * i / max(1, total))
+                    self.ui.progress.configure(value=100 * i / max(1, total))
                     if time.monotonic() - self.last_refresh > 0.8:
                         self.refresh()
+                elif kind == "thumb":
+                    self.ui.thumb.accept(*value)
+                elif kind == "cover":
+                    if not self.album:
+                        self.ui.home_cover = value
+                        self.ui.paint_cover()
                 elif kind == "preview":
                     number, p, full, data, error = value
                     if number != self.preview_number or p is not self.current:
@@ -367,37 +337,79 @@ class Studio(tk.Tk):
                         self.tell(str(error))
                     elif self.current is p:
                         self.show_comparison(p, q, images)
+            self.dispatch_pending()
         finally:
             if not (self.closing and not self.busy) and self.winfo_exists():
                 self.pump_job = self.after(70, self.pump)
 
+    def sync_actions(self):
+        switching = "open" in self.pending or "rescan" in self.pending
+        available = bool(self.photos) and not switching
+
+        def enabled(widget, allowed):
+            widget.state(["!disabled"] if allowed else ["disabled"])
+
+        enabled(self.ui.open_btn, not self.busy or self.job_type in ("scan", "analysis"))
+        enabled(self.ui.run_btn, available and (not self.busy or self.loading))
+        enabled(self.ui.export_btn, available and (not self.busy or self.loading))
+        enabled(self.ui.profile, not switching and (not self.busy or self.loading))
+
     def refresh(self):
         self.last_refresh = time.monotonic()
         query = self.search.get().strip().casefold()
-        self.visible = self.filtered(self.photos, self.filter.get(), query)
-        old = self.tree.get_children()
-        ids = [p.key for p in self.visible]
-        if tuple(ids) != old:
-            self.tree.delete(*old)
-            self.display_rows = {p.key: self.row(p) for p in self.visible}
-            for key, values in self.display_rows.items():
-                self.tree.insert("", "end", iid=key, values=values)
-            if self.current and self.current.key in ids:
-                self.tree.selection_set(self.current.key)
-            elif ids:
-                self.tree.selection_set(ids[0])
-            else:
+        name = self.filter.get()
+        old_key = self.current.key if self.current else None
+        old_index = self.positions.get(old_key, 0)
+        self.visible = self.filtered(self.photos, name, query)
+        self.positions = {p.key: i for i, p in enumerate(self.visible)}
+        selected = old_key if old_key in self.positions else None
+        if self.resume_key and self.photos:
+            if self.resume_key in self.positions:
+                selected = self.resume_key
+            self.resume_key = None
+        if selected is None and self.visible:
+            selected = self.visible[min(old_index, len(self.visible) - 1)].key
+        self.ui.update_scope(self.photos, self.visible, name)
+        self.ui.thumb.set_photos(self.visible, selected)
+        if selected:
+            self.select_key(selected)
+        else:
+            if self.current:
                 self.current = None
                 self.preview_number += 1
                 self.viewer.waiting()
+            self.ui.photo_info(None, -1, 0)
+        self.sync_actions()
+        if self.visible:
+            self.ui.empty_state(None, "")
+        elif self.loading and not self.photos:
+            self.ui.empty_state("正在打开目录", "照片列出后就能开始复核。")
+        elif not self.photos:
+            self.ui.empty_state(
+                "目录中没有照片", "可选择含有 RAW 或 JPG 的拍摄目录。", "打开其他目录", self.choose
+            )
+        elif query:
+            self.ui.empty_state(
+                "没有搜索结果", "试试其他文件名、主体或种类。", "清空搜索", lambda: self.search.set("")
+            )
+        elif name in QUALITY and (self.loading or self.job_type == "analysis"):
+            self.ui.empty_state(
+                "正在等待初筛结果", "符合条件的照片会陆续出现在这里。", "查看全部照片", self.reset_view
+            )
+        elif name == "未复核" and self.history:
+            self.ui.empty_state(
+                "这批照片已复核完",
+                "可以导出已保留照片，或撤销刚才的人工标记。",
+                "撤销上次标记",
+                self.undo_mark,
+            )
         else:
-            for p in self.visible:
-                new = self.row(p)
-                if self.display_rows.get(p.key) != new:
-                    self.display_rows[p.key] = new
-                    self.tree.item(p.key, values=new)
-        self.counter.configure(text=f"照片  {len(ids)} / {len(self.photos)}")
-        self.detail()
+            self.ui.empty_state(
+                "当前筛选没有照片",
+                f"本批次共有 {len(self.photos):,} 组照片。",
+                "查看全部照片",
+                self.reset_view,
+            )
 
     @staticmethod
     def filtered(photos, name, query):
@@ -411,23 +423,19 @@ class Studio(tk.Tk):
             )
         ]
 
-    @staticmethod
-    def row(p):
-        return (
-            p.primary.name,
-            str(p.rating) if p.rating is not None else "·",
-            p.pick or ("初筛" if "废片候选" in p.result.get("flags", []) else ""),
-        )
-
-    def selected(self, event=None):
-        ids = self.tree.selection()
-        if ids and ids[0] in self.by_id:
-            p = self.by_id[ids[0]]
-            if p is not self.current:
-                self.current = p
-                self.viewer.waiting(p)
+    def select_key(self, key):
+        if key not in self.positions:
+            return
+        p = self.by_id[key]
+        self.last_selected_key = key
+        if self.current is not p:
+            self.current = p
+            self.viewer.waiting(p)
+            self.ui.thumb.select(key)
+            self.preview_number += 1
+            if self.ui.mode == "review":
                 self.preview()
-            self.detail()
+        self.ui.photo_info(p, self.positions[key], len(self.visible))
 
     def preview(self, full=False):
         p = self.current
@@ -450,81 +458,44 @@ class Studio(tk.Tk):
 
         self.preview_future = self.preview_pool.submit(work)
 
-    def detail(self):
-        p = self.current
-        if not p:
-            self.filename.configure(text="复核照片")
-            self.info.configure(text="")
-            self.stars_label.configure(text="星级")
-            self.details.configure(text="")
-            return
-        r = p.result
-        m = p.meta or {}
-        self.filename.configure(text=p.primary.name)
-        self.info.configure(
-            text=" + ".join(x.suffix[1:].upper() for x in p.files) + "\n" + m.get("camera", "")
-        )
-        self.stars_label.configure(
-            text=f"星级   {p.rating if p.rating is not None else '未评分'}   "
-            + ("· 工作台" if p.stars is not None else m.get("rating_source", ""))
-        )
-        lines = [f"人工标记   {p.pick or '未复核'}"]
-        if r:
-            lines += [
-                "",
-                "、".join(r.get("flags", [])) or ("需检查" if r.get("error") else "未命中筛选规则"),
-            ]
-            if r.get("subject"):
-                lines.append(f"主体   {r['subject']}  {r['confidence']:.0%}")
-            if r.get("focus"):
-                lines.append(f"对焦   {r['focus']}")
-            if r.get("roi_sharp") is not None:
-                lines.append(f"局部 / 全图   {r['roi_sharp']:.0f} / {r['sharp']:.0f}")
-            if r.get("candidates"):
-                lines += ["", "鸟种候选"] + [f"{name}   {s:.0%}" for name, s in r["candidates"]]
-            if r.get("custom_candidates"):
-                lines += ["", "自定义分类候选"] + [
-                    f"{name}   {s:.0%}" for name, s in r["custom_candidates"]
-                ]
-            lines += r.get("reasons", [])[:3]
-        else:
-            lines += ["", "尚未自动初筛"]
-        if p.species:
-            lines.append("人工种类   " + p.species)
-        self.details.configure(text="\n".join(lines))
-        self.viewer.schedule()
-
     def step(self, offset):
-        if self.current not in self.visible:
-            return
-        i = self.visible.index(self.current) + offset
-        if 0 <= i < len(self.visible):
-            key = self.visible[i].key
-            self.tree.selection_set(key)
-            self.tree.see(key)
-            self.selected()
-
-    def mark(self, field, value, advance=False):
         if not self.current:
             return
-        old = self.current
-        following = None
-        if advance and old in self.visible:
-            pos = self.visible.index(old) + 1
-            if pos < len(self.visible):
-                following = self.visible[pos]
-        self.catalog.mark(old, field, value)
+        i = self.positions.get(self.current.key, -1) + offset
+        if 0 <= i < len(self.visible):
+            self.select_key(self.visible[i].key)
+
+    def change_mark(self, p, fields, advance=False):
+        before = {key: getattr(p, key) for key in fields}
+        i = self.positions.get(p.key, -1)
+        following = self.visible[i + 1].key if advance and 0 <= i < len(self.visible) - 1 else None
+        if before != fields:
+            self.catalog.mark_many([(p, fields)])
+            self.history.append((p.key, before, dict(fields)))
         self.refresh()
-        if following and following in self.visible:
-            self.tree.selection_set(following.key)
-            self.tree.see(following.key)
-            self.selected()
+        if following:
+            self.select_key(following)
+
+    def mark(self, field, value, advance=False):
+        if self.current:
+            self.change_mark(self.current, {field: value}, advance)
+
+    def undo_mark(self):
+        if not self.history:
+            return
+        key, before, after = self.history.pop()
+        photo = self.by_id.get(key)
+        if photo and all(getattr(photo, k) == v for k, v in after.items()):
+            self.catalog.mark_many([(photo, before)])
+            self.refresh()
+            self.select_key(key)
+            self.tell("已撤销人工标记  ·  " + photo.primary.name)
+        else:
+            self.refresh()
 
     def clear_mark(self):
         if self.current:
-            self.catalog.mark(self.current, "pick", "")
-            self.catalog.mark(self.current, "stars", None)
-            self.refresh()
+            self.change_mark(self.current, {"pick": "", "stars": None})
 
     def set_kind(self):
         if self.current:
@@ -542,30 +513,23 @@ class Studio(tk.Tk):
             return
         self.filter.set(label)
         self.refresh()
-        if self.busy and not self.loading:
+        if label not in QUALITY or (self.busy and not self.loading):
             return
-        cfg = self.settings
-        if label == "主体居中" and not cfg.center:
-            cfg.center = True
-            cfg.profile = "自定义"
-        if label == "疑似未合焦" and not cfg.focus:
-            cfg.focus = True
-            cfg.profile = "自定义"
-        if label == "疑似糊片" and not cfg.sharpness:
-            cfg.sharpness = True
-            cfg.profile = "自定义"
-        if label == "废片候选" and not (cfg.sharpness or cfg.exposure or cfg.focus):
-            cfg.sharpness = True
-            cfg.profile = "自定义"
-        signature = cfg.analysis_key()
-        if any(p.recipe != signature or not p.result for p in self.photos):
-            cfg.save()
-            self.flow_label.configure(text="流程 · " + cfg.profile)
-            self.analyze()
+        opts = replace(self.settings)
+        module = {"主体居中": "center", "疑似未合焦": "focus", "疑似糊片": "sharpness"}.get(label)
+        if module:
+            setattr(opts, module, True)
+        elif not (opts.sharpness or opts.exposure or opts.focus):
+            opts.sharpness = True
+        signature = opts.analysis_key()
+        if (self.loading and not self.photos) or any(
+            p.recipe != signature or not p.result for p in self.photos
+        ):
+            self.analyze(opts)
 
-    def analyze(self):
+    def analyze(self, options=None):
         if self.loading:
-            self.after_metadata = self.analyze
+            self.pending["analysis"] = lambda: self.analyze(options)
             self.tell("已安排初筛。读取已有评级后自动开始，可先看图。")
             return
         if not self.idle_ok():
@@ -573,7 +537,7 @@ class Studio(tk.Tk):
         if not self.photos:
             self.tell("先打开有照片的目录。")
             return
-        opts = replace(self.settings)
+        opts = options or replace(self.settings)
         if not any(
             (
                 opts.focus,
@@ -593,18 +557,30 @@ class Studio(tk.Tk):
             return run_analysis(self.photos, self.catalog, opts, self.cancel, self.emit)
 
         self.tell("正在准备自动初筛…")
-        self.worker(job, lambda s: self.tell(s))
+        self.worker(job, lambda text: self.tell(text), kind="analysis")
 
     def configure_flow(self):
-        if self.idle_ok():
+        if self.loading or self.idle_ok():
             settings_dialog(self)
 
-    def changed_settings(self, rescan):
-        self.flow_label.configure(text="流程 · " + self.settings.profile)
-        if rescan and self.album:
-            self.open(self.album)
-            return
-        self.tell("流程已保存，点「自动初筛」按新设置更新结果。")
+    def changed_settings(self, rescan, start=False):
+        self.ui.profile.configure(text=self.settings.profile + "  ▾")
+
+        def apply():
+            if rescan and self.album:
+                self.open(self.album)
+            if start:
+                self.analyze()
+
+        if rescan and self.loading:
+            self.pending.clear()
+            self.pending["rescan"] = apply
+            self.cancel.set()
+            self.sync_actions()
+        else:
+            apply()
+        if not start and not rescan:
+            self.tell("流程已保存。")
 
     def export(self):
         if self.photos and (self.loading or self.idle_ok()):
@@ -704,12 +680,14 @@ class Studio(tk.Tk):
             "导入选片", summary + "\n\n将匹配项的选择、星级或种类保存到本机工作台？", parent=self
         ):
             self.catalog.mark_many(found)
+            self.history.clear()
             self.refresh()
             self.tell(summary)
 
     def classic(self):
         if self.loading and self.photos:
-            self.after_metadata = self.classic
+            self.pending.clear()
+            self.pending["classic"] = self.classic
             self.cancel.set()
             self.tell("正在结束当前评级读取，随后打开经典工具。")
             return
@@ -737,10 +715,10 @@ class Studio(tk.Tk):
         self.worker(run, lambda _: self.open(self.album), cancellable=False)
 
     def compare(self):
-        if self.current not in self.visible or len(self.visible) < 2:
-            return
-        i = self.visible.index(self.current)
         p = self.current
+        if not p or p.key not in self.positions or len(self.visible) < 2:
+            return
+        i = self.positions[p.key]
         q = self.visible[i + 1] if i + 1 < len(self.visible) else self.visible[i - 1]
         self.tell("正在载入两张照片…")
 
@@ -753,28 +731,59 @@ class Studio(tk.Tk):
         self.preview_pool.submit(job)
 
     def show_comparison(self, p, q, images):
-        from PIL import ImageTk
+        from PIL import ImageOps, ImageTk
 
-        w = tk.Toplevel(self)
-        w.title("邻片对比")
-        w.transient(self)
-        size = (min(620, (self.winfo_screenwidth() - 90) // 2), min(560, self.winfo_screenheight() - 150))
+        win = tk.Toplevel(self)
+        self.tell("已打开邻片对比")
+        win.title("邻片对比")
+        win.transient(self)
+        win.configure(bg=ui.BG)
+        width = max(620, min(self.winfo_width() - 50, 1180))
+        height = max(420, min(self.winfo_height() - 65, 715))
+        win.geometry(
+            f"{width}x{height}+{max(0, self.winfo_rootx() + 16)}+{max(0, self.winfo_rooty() + 12)}"
+        )
+        win.minsize(560, 360)
+        win.grab_set()
+        win.bind("<Escape>", lambda _: win.destroy())
+        bar = tk.Frame(win, bg=ui.BG, padx=16, pady=12)
+        bar.pack(fill="x")
+        ui.label(bar, "邻片对比", size=21, bold=True).pack(side="left")
+        ttk.Button(bar, text="返回复核", command=win.destroy, style="Ghost.TButton").pack(side="right")
+        area = tk.Frame(win, bg=ui.BG, padx=8, pady=8)
+        area.pack(fill="both", expand=True)
+        area.rowconfigure(0, weight=1)
+
+        def review(photo):
+            win.destroy()
+            self.select_key(photo.key)
+            self.set_mode("review")
+
+        def keep(photo):
+            win.destroy()
+            self.change_mark(photo, {"pick": "保留"})
+
         for col, (photo, (im, _)) in enumerate(zip((p, q), images)):
-            view = im.copy()
-            view.thumbnail(size)
-            frame = ttk.Frame(w, padding=6)
-            frame.grid(row=0, column=col, sticky="n")
-            t = ImageTk.PhotoImage(view)
-            label = ttk.Label(frame, image=t)
-            label.image = t
-            label.pack()
-            ttk.Label(frame, text=photo.primary.name).pack()
+            area.columnconfigure(col, weight=1, uniform="photo")
+            frame = tk.Frame(area, bg=ui.SIDE)
+            frame.grid(row=0, column=col, sticky="nsew", padx=4)
+            ui.label(frame, photo.primary.name, bg=ui.SIDE, bold=True).pack(anchor="w", padx=10, pady=8)
+            controls = tk.Frame(frame, bg=ui.SIDE, padx=8, pady=7)
+            controls.pack(side="bottom", fill="x")
             ttk.Button(
-                frame,
-                text="保留这张",
-                command=lambda x=photo: (self.catalog.mark(x, "pick", "保留"), self.refresh(), w.destroy()),
-            ).pack()
-        w.grab_set()
+                controls, text="保留这张", style="Keep.TButton", command=lambda x=photo: keep(x)
+            ).pack(side="left")
+            ttk.Button(controls, text="单张复核", command=lambda x=photo: review(x)).pack(side="right")
+            canvas = tk.Canvas(frame, bg=ui.CANVAS, bd=0, highlightthickness=0, width=1, height=1)
+            canvas.pack(fill="both", expand=True)
+
+            def draw(ev, image=im, view=canvas):
+                box = (max(1, ev.width), max(1, ev.height))
+                view.preview = ImageTk.PhotoImage(ImageOps.contain(image, box), master=view)
+                view.delete("all")
+                view.create_image(box[0] // 2, box[1] // 2, image=view.preview)
+
+            canvas.bind("<Configure>", draw)
 
     def help(self):
         from tkinter.scrolledtext import ScrolledText
@@ -805,6 +814,12 @@ class Studio(tk.Tk):
         if self.pump_job:
             self.after_cancel(self.pump_job)
             self.pump_job = None
+        if self.search_job:
+            self.after_cancel(self.search_job)
+        if self.initial_job:
+            self.after_cancel(self.initial_job)
+        self.ui.thumb.close()
+        self.remember()
         self.preview_pool.shutdown(wait=False, cancel_futures=True)
         if self.catalog:
             self.catalog.close()

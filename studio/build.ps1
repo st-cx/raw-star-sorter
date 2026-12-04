@@ -21,7 +21,10 @@ $bundle=Join-Path $out '选片工作台'
 if(Test-Path -LiteralPath $bundle){throw "Choose a new output directory: $bundle"}
 $null=[IO.Directory]::CreateDirectory($build)
 $env:PYINSTALLER_CONFIG_DIR=Join-Path $build 'cache'
-& $pythonExe -m PyInstaller --onedir --windowed --contents-directory '程序' --name '选片工作台' --distpath $out --workpath (Join-Path $build 'work') --specpath $build --collect-binaries rawpy --collect-binaries onnxruntime --hidden-import PIL._tkinter_finder --exclude-module sympy --exclude-module pytest (Join-Path $PSScriptRoot 'main.py')
+$appIcon=Join-Path $build 'studio.ico'
+& $pythonExe -c "import sys; sys.path.insert(0,sys.argv[1]); from ui_theme import brand_image; brand_image(256).save(sys.argv[2],sizes=[(s,s) for s in (16,24,32,40,48,64,128,256)])" $PSScriptRoot $appIcon
+if($LASTEXITCODE){throw 'Could not build the application icon.'}
+& $pythonExe -m PyInstaller --icon $appIcon --onedir --windowed --contents-directory '程序' --name '选片工作台' --distpath $out --workpath (Join-Path $build 'work') --specpath $build --collect-binaries rawpy --collect-binaries onnxruntime --hidden-import PIL._tkinter_finder --exclude-module sympy --exclude-module pytest (Join-Path $PSScriptRoot 'main.py')
 if($LASTEXITCODE){throw "PyInstaller failed ($LASTEXITCODE)"}
 $data=Join-Path $bundle '程序'
 $notices=Join-Path $data '许可'
